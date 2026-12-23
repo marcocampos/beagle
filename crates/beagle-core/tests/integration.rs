@@ -2426,3 +2426,251 @@ fn iso_downloader_streams_resumes_verifies_and_rejects_corrupt_http() {
 
     let _ = server_handle.join();
 }
+
+#[test]
+fn wim_edition_parser_autounattend_index_and_driver_injection() {
+    use beagle_core::partition::exfat::ExFatReader;
+    use beagle_core::partition::{UEFI_EXFAT_BOOTAA64_EFI, UEFI_EXFAT_BOOTX64_EFI};
+    use beagle_core::windows::parse_wim_xml_editions;
+    use beagle_core::{IsoFilesystem, WindowsUnattendOptions};
+
+    // 1. Parse realistic multi-edition Windows 11 WIM XML manifest
+    let xml = r#"<WIM><IMAGE INDEX="1"><NAME>Windows 11 Home</NAME><DISPLAYNAME>Windows 11 Home</DISPLAYNAME><TOTALBYTES>15000000000</TOTALBYTES><WINDOWS><ARCH>9</ARCH><EDITIONID>Core</EDITIONID><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26200</BUILD><SPBUILD>6584</SPBUILD></VERSION></WINDOWS></IMAGE><IMAGE INDEX="6"><NAME>Windows 11 Pro</NAME><DISPLAYNAME>Windows 11 Pro</DISPLAYNAME><TOTALBYTES>15500000000</TOTALBYTES><WINDOWS><ARCH>9</ARCH><EDITIONID>Professional</EDITIONID><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26200</BUILD><SPBUILD>6584</SPBUILD></VERSION></WINDOWS></IMAGE></WIM>"#;
+    let editions = parse_wim_xml_editions(xml);
+    assert_eq!(editions.len(), 2);
+    assert_eq!(editions[0].index, 1);
+    assert_eq!(editions[0].name, "Windows 11 Home");
+    assert_eq!(editions[0].architecture.as_deref(), Some("amd64"));
+    assert_eq!(editions[0].build.as_deref(), Some("10.0.26200.6584"));
+    assert_eq!(editions[1].index, 6);
+    assert_eq!(editions[1].edition_id.as_deref(), Some("Professional"));
+
+    // 2. Verify autounattend.xml embeds `/IMAGE/INDEX` when image_index is selected
+    let unattend = WindowsUnattendOptions {
+        image_index: Some(6),
+        ..WindowsUnattendOptions::recommended_bypasses()
+    };
+    let generated = unattend.generate_xml("amd64").unwrap().unwrap();
+    assert!(generated.contains("<Key>/IMAGE/INDEX</Key>"));
+    assert!(generated.contains("<Value>6</Value>"));
+
+    // 3. Flash synthetic Windows ISO onto exFAT with driver injection + verify both x64 & aa64 ESP
+    let dir = TempDir::new().unwrap();
+    let iso_path = dir.path().join("win_drv.iso");
+    let efi_payload = b"MZ_TEST_BOOTMGFW".to_vec();
+    let boot_wim = build_synthetic_wim(1, 2048);
+    let install_wim = build_synthetic_wim(2, 64 * 1024);
+    fs::write(
+        &iso_path,
+        build_synthetic_windows_udf_iso("WIN11_DRV", &efi_payload, &boot_wim, &install_wim),
+    )
+    .unwrap();
+
+    let drv_dir = dir.path().join("nvme_vmd");
+    fs::create_dir_all(drv_dir.join("x64")).unwrap();
+    fs::write(drv_dir.join("iaStorVD.inf"), b"[Version]\r\nClass=SCSIAdapter\r\n").unwrap();
+    fs::write(drv_dir.join("x64/iaStorVD.sys"), b"FAKE_SYS_DRIVER_BYTES").unwrap();
+
+    let usb_path = dir.path().join("usb_win_drv.bin");
+    let mock = MockDevice::create("usb_drv", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let opts = FlashOptions {
+        mode: FlashMode::Iso,
+        partition_scheme: Some(PartitionScheme::Gpt),
+        iso_filesystem: IsoFilesystem::Exfat,
+        verify: true,
+        windows_unattend: unattend,
+        win_driver_dirs: vec![drv_dir],
+        ..FlashOptions::default()
+    };
+
+    let rep = FlashEngine::new(&backend)
+        .flash(&iso_path, "usb_drv", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(rep.verified);
+
+    // Inspect GPT entries and verify injected `$WinPEDriver$` files + dual-arch ESP
+    let mut raw = File::open(&usb_path).unwrap();
+    raw.seek(SeekFrom::Start(2 * 512)).unwrap();
+    let mut entries = [0u8; 256];
+    raw.read_exact(&mut entries).unwrap();
+    let data_start = u64::from_le_bytes(entries[32..40].try_into().unwrap());
+    let data_end = u64::from_le_bytes(entries[40..48].try_into().unwrap());
+    let esp_start = u64::from_le_bytes(entries[160..168].try_into().unwrap());
+    let esp_end = u64::from_le_bytes(entries[168..176].try_into().unwrap());
+
+    let data_layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: data_start,
+        sector_count: data_end - data_start + 1,
+        byte_offset: data_start * 512,
+        byte_length: (data_end - data_start + 1) * 512,
+        mbr_disk_signature: None,
+    };
+    let esp_layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: esp_start,
+        sector_count: esp_end - esp_start + 1,
+        byte_offset: esp_start * 512,
+        byte_length: (esp_end - esp_start + 1) * 512,
+        mbr_disk_signature: None,
+    };
+
+    {
+        let mut h = backend.open_ro(&mock.info).unwrap();
+        let mut exfat = ExFatReader::open(&mut *h, &data_layout).unwrap();
+        assert_eq!(
+            exfat.read_file_to_vec("$WinPEDriver$/nvme_vmd/iaStorVD.inf").unwrap(),
+            b"[Version]\r\nClass=SCSIAdapter\r\n"
+        );
+        assert_eq!(
+            exfat.read_file_to_vec("$WinPEDriver$/nvme_vmd/x64/iaStorVD.sys").unwrap(),
+            b"FAKE_SYS_DRIVER_BYTES"
+        );
+        let xml_on_usb = String::from_utf8(exfat.read_file_to_vec("autounattend.xml").unwrap()).unwrap();
+        assert!(xml_on_usb.contains("<Value>6</Value>"));
+    }
+
+    {
+        let mut h = backend.open_ro(&mock.info).unwrap();
+        let esp_fs =
+            FileSystem::new(AlignedPartitionIo::new(&mut *h, &esp_layout), FsOptions::new()).unwrap();
+        let mut got_x64 = Vec::new();
+        esp_fs
+            .root_dir()
+            .open_file("EFI/BOOT/BOOTX64.EFI")
+            .unwrap()
+            .read_to_end(&mut got_x64)
+            .unwrap();
+        assert_eq!(got_x64, UEFI_EXFAT_BOOTX64_EFI);
+
+        let mut got_aa64 = Vec::new();
+        esp_fs
+            .root_dir()
+            .open_file("EFI/BOOT/BOOTAA64.EFI")
+            .unwrap()
+            .read_to_end(&mut got_aa64)
+            .unwrap();
+        assert_eq!(got_aa64, UEFI_EXFAT_BOOTAA64_EFI);
+    }
+}
+
+#[test]
+fn multiboot_usb_init_list_and_in_place_iso_append() {
+    use beagle_core::partition::exfat::ExFatReader;
+    use beagle_core::partition::{UEFI_MULTIBOOT_BOOTAA64_EFI, UEFI_MULTIBOOT_BOOTX64_EFI};
+    use beagle_core::{
+        DeviceSafetyPolicy, MultiBootInitOptions, add_multiboot_iso, init_multiboot_usb,
+        list_multiboot_usb,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let iso1_path = dir.path().join("first-os.iso");
+    let iso2_path = dir.path().join("second-os.iso");
+    let iso1_data: Vec<u8> = (0..(180 * 1024)).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
+    let iso2_data: Vec<u8> = (0..(260 * 1024)).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+    fs::write(&iso1_path, &iso1_data).unwrap();
+    fs::write(&iso2_path, &iso2_data).unwrap();
+
+    let usb_path = dir.path().join("multiboot_usb.bin");
+    let mock = MockDevice::create("usb_mb", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    // 1. Initialize Multi-Boot USB with first-os.iso
+    let init_opts = MultiBootInitOptions {
+        volume_label: "BEAGLE_MB".into(),
+        initial_isos: vec![iso1_path.clone()],
+        verify: true,
+        eject: false,
+        safety: DeviceSafetyPolicy::strict(),
+    };
+    let init_rep = init_multiboot_usb(&backend, "usb_mb", &init_opts, &NoopProgress, &CancelToken::new()).unwrap();
+    assert!(init_rep.verified);
+    assert_eq!(init_rep.isos_written.len(), 1);
+    assert_eq!(init_rep.isos_written[0].filename, "first-os.iso");
+
+    let status1 = list_multiboot_usb(&backend, "usb_mb").unwrap();
+    assert_eq!(status1.volume_label.as_deref(), Some("BEAGLE_MB"));
+    assert_eq!(status1.isos.len(), 1);
+    assert!(status1.free_bytes > 30 * 1024 * 1024);
+
+    // 2. Append second-os.iso IN-PLACE without erasing first-os.iso
+    let add_rep = add_multiboot_iso(
+        &backend,
+        "usb_mb",
+        &iso2_path,
+        &DeviceSafetyPolicy::strict(),
+        true,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(add_rep.verified);
+    assert_eq!(add_rep.bytes_written, iso2_data.len() as u64);
+
+    let status2 = list_multiboot_usb(&backend, "usb_mb").unwrap();
+    assert_eq!(status2.isos.len(), 2);
+    assert!(status2.free_bytes < status1.free_bytes);
+
+    // 3. Verify BOTH ISOs read back byte-for-byte identically AND ESP carries dual-arch Multi-Boot UEFI menu
+    let mut raw = File::open(&usb_path).unwrap();
+    raw.seek(SeekFrom::Start(2 * 512)).unwrap();
+    let mut entries = [0u8; 256];
+    raw.read_exact(&mut entries).unwrap();
+    let data_start = u64::from_le_bytes(entries[32..40].try_into().unwrap());
+    let data_end = u64::from_le_bytes(entries[40..48].try_into().unwrap());
+    let esp_start = u64::from_le_bytes(entries[160..168].try_into().unwrap());
+    let esp_end = u64::from_le_bytes(entries[168..176].try_into().unwrap());
+
+    let data_layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: data_start,
+        sector_count: data_end - data_start + 1,
+        byte_offset: data_start * 512,
+        byte_length: (data_end - data_start + 1) * 512,
+        mbr_disk_signature: None,
+    };
+    let esp_layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: esp_start,
+        sector_count: esp_end - esp_start + 1,
+        byte_offset: esp_start * 512,
+        byte_length: (esp_end - esp_start + 1) * 512,
+        mbr_disk_signature: None,
+    };
+
+    {
+        let mut h = backend.open_ro(&mock.info).unwrap();
+        let mut exfat = ExFatReader::open(&mut *h, &data_layout).unwrap();
+        assert_eq!(exfat.read_file_to_vec("isos/first-os.iso").unwrap(), iso1_data);
+        assert_eq!(exfat.read_file_to_vec("isos/second-os.iso").unwrap(), iso2_data);
+    }
+
+    {
+        let mut h = backend.open_ro(&mock.info).unwrap();
+        let esp_fs =
+            FileSystem::new(AlignedPartitionIo::new(&mut *h, &esp_layout), FsOptions::new()).unwrap();
+        let mut got_x64 = Vec::new();
+        esp_fs
+            .root_dir()
+            .open_file("EFI/BOOT/BOOTX64.EFI")
+            .unwrap()
+            .read_to_end(&mut got_x64)
+            .unwrap();
+        assert_eq!(got_x64, UEFI_MULTIBOOT_BOOTX64_EFI);
+
+        let mut got_aa64 = Vec::new();
+        esp_fs
+            .root_dir()
+            .open_file("EFI/BOOT/BOOTAA64.EFI")
+            .unwrap()
+            .read_to_end(&mut got_aa64)
+            .unwrap();
+        assert_eq!(got_aa64, UEFI_MULTIBOOT_BOOTAA64_EFI);
+    }
+}

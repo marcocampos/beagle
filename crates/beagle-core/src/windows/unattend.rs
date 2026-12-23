@@ -17,6 +17,10 @@ pub struct WindowsUnattendOptions {
     pub disable_privacy_questions: bool,
     /// Disable automatic BitLocker device encryption (`PreventDeviceEncryption = 1`).
     pub disable_bitlocker: bool,
+    /// Optional 1-based Windows edition index inside `install.wim` / `install.esd` to pre-select
+    /// automatically in Windows Setup (`<InstallFrom><MetaData><Key>/IMAGE/INDEX</Key>...`).
+    #[serde(default)]
+    pub image_index: Option<u32>,
 }
 
 impl WindowsUnattendOptions {
@@ -28,6 +32,7 @@ impl WindowsUnattendOptions {
             local_account: None,
             disable_privacy_questions: true,
             disable_bitlocker: true,
+            image_index: None,
         }
     }
 
@@ -38,10 +43,18 @@ impl WindowsUnattendOptions {
             || self.local_account.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.disable_privacy_questions
             || self.disable_bitlocker
+            || self.image_index.is_some()
     }
 
     /// Validates user-supplied fields (e.g., local account username) before writing.
     pub fn validate(&self) -> Result<()> {
+        if let Some(idx) = self.image_index
+            && idx == 0
+        {
+            return Err(BeagleError::PlatformError(
+                "Windows edition image index must be >= 1".into(),
+            ));
+        }
         if let Some(ref name) = self.local_account {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -85,31 +98,45 @@ impl WindowsUnattendOptions {
         xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n");
         xml.push_str("<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n");
 
-        // 1. windowsPE pass: hardware requirement bypasses (LabConfig)
-        if self.bypass_hardware_checks {
+        // 1. windowsPE pass: hardware requirement bypasses (LabConfig) and optional edition pre-selection
+        if self.bypass_hardware_checks || self.image_index.is_some() {
             xml.push_str("  <settings pass=\"windowsPE\">\r\n");
             xml.push_str(&format!(
                 "    <component name=\"Microsoft-Windows-Setup\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\r\n"
             ));
-            xml.push_str("      <RunSynchronous>\r\n");
-            let lab_keys = [
-                ("BypassTPMCheck", "Bypass TPM 2.0 check"),
-                ("BypassSecureBootCheck", "Bypass Secure Boot check"),
-                ("BypassRAMCheck", "Bypass 4 GiB RAM check"),
-                ("BypassCPUCheck", "Bypass CPU check"),
-                ("BypassStorageCheck", "Bypass Storage check"),
-            ];
-            for (idx, (val_name, desc)) in lab_keys.iter().enumerate() {
-                let order = idx + 1;
-                xml.push_str("        <RunSynchronousCommand wcm:action=\"add\">\r\n");
-                xml.push_str(&format!("          <Order>{order}</Order>\r\n"));
-                xml.push_str(&format!("          <Description>{desc}</Description>\r\n"));
-                xml.push_str(&format!(
-                    "          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {val_name} /t REG_DWORD /d 1 /f</Path>\r\n"
-                ));
-                xml.push_str("        </RunSynchronousCommand>\r\n");
+            if let Some(idx) = self.image_index {
+                xml.push_str("      <ImageInstall>\r\n");
+                xml.push_str("        <OSImage>\r\n");
+                xml.push_str("          <InstallFrom>\r\n");
+                xml.push_str("            <MetaData wcm:action=\"add\">\r\n");
+                xml.push_str("              <Key>/IMAGE/INDEX</Key>\r\n");
+                xml.push_str(&format!("              <Value>{idx}</Value>\r\n"));
+                xml.push_str("            </MetaData>\r\n");
+                xml.push_str("          </InstallFrom>\r\n");
+                xml.push_str("        </OSImage>\r\n");
+                xml.push_str("      </ImageInstall>\r\n");
             }
-            xml.push_str("      </RunSynchronous>\r\n");
+            if self.bypass_hardware_checks {
+                xml.push_str("      <RunSynchronous>\r\n");
+                let lab_keys = [
+                    ("BypassTPMCheck", "Bypass TPM 2.0 check"),
+                    ("BypassSecureBootCheck", "Bypass Secure Boot check"),
+                    ("BypassRAMCheck", "Bypass 4 GiB RAM check"),
+                    ("BypassCPUCheck", "Bypass CPU check"),
+                    ("BypassStorageCheck", "Bypass Storage check"),
+                ];
+                for (idx, (val_name, desc)) in lab_keys.iter().enumerate() {
+                    let order = idx + 1;
+                    xml.push_str("        <RunSynchronousCommand wcm:action=\"add\">\r\n");
+                    xml.push_str(&format!("          <Order>{order}</Order>\r\n"));
+                    xml.push_str(&format!("          <Description>{desc}</Description>\r\n"));
+                    xml.push_str(&format!(
+                        "          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {val_name} /t REG_DWORD /d 1 /f</Path>\r\n"
+                    ));
+                    xml.push_str("        </RunSynchronousCommand>\r\n");
+                }
+                xml.push_str("      </RunSynchronous>\r\n");
+            }
             xml.push_str("    </component>\r\n");
             xml.push_str("  </settings>\r\n");
         }

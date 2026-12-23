@@ -6,6 +6,7 @@ pub mod flash;
 pub mod freedos;
 pub mod image;
 pub mod linux_boot;
+pub mod multiboot;
 pub mod partition;
 pub mod progress;
 pub mod windows;
@@ -25,8 +26,12 @@ pub use error::{BeagleError, Result};
 pub use flash::{FlashEngine, FlashMode, FlashOptions, FlashReport, TargetSystem};
 pub use freedos::{FreeDosOptions, FreeDosReport, create_freedos_usb};
 pub use image::{CompressionFormat, ImageInfo, ImageKind, inspect_image};
+pub use multiboot::{
+    MultiBootInitOptions, MultiBootIsoEntry, MultiBootReport, MultiBootStatus, add_multiboot_iso,
+    init_multiboot_usb, list_multiboot_usb,
+};
 pub use partition::{
     BiosBootTarget, DualPartitionLayout, IsoFilesystem, PartitionScheme, PartitionSpec,
 };
 pub use progress::{CancelToken, FlashStage, FnProgress, NoopProgress, ProgressEvent, ProgressReporter};
-pub use windows::WindowsUnattendOptions;
+pub use windows::{WimEditionInfo, WindowsUnattendOptions, inspect_wim_editions};

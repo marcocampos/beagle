@@ -11,7 +11,8 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
   - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
   - **Built-in official ISO downloader** — Dynamically resolves official release links and upstream SHA-256 checksums for Ubuntu, Debian, Fedora, Alpine Linux, Arch Linux, FreeDOS, and Windows 10/11 (plus direct custom HTTPS URLs) with HTTP Range resume and automatic SHA-256 verification (`beagle download` + `beagle-gui` **Download ISO** tab).
-  - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB UEFI ESP** dual-partition mode (with Beagle's 9 KiB `#![no_std]` pure-Rust UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …) and XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
+  - **Windows bootable USB mode (UEFI x64/ARM64 & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB dual-arch UEFI ESP** mode (with Beagle's pure-Rust `x86_64` & `aarch64` UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …), WIM/ESD XML edition inspector (`--win-edition-index`), `$WinPEDriver$` driver slipstreaming (`--win-driver`), XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
+  - **Multi-Boot UEFI USB mode (Ventoy-style)** — Pure-Rust dual-arch (`x86_64` + `aarch64`) UEFI Multi-Boot Menu & Virtual ISO / El Torito EFI chainloader on exFAT (`beagle multiboot init|list|add` + **Multi-Boot** GUI tab) supporting in-place ISO appending without erasing existing ISOs.
 - **`crates/beagle-cli`** — Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, and `--json` / NDJSON output.
 - **`crates/beagle-gui`** — Native pure-Rust Rufus-style desktop GUI (`beagle-gui`, built on `eframe`/`egui` + `rfd`) with live USB hotplug detection, drag-and-drop image inspection, Flash/Check/FreeDOS tabs, and OS-native privilege elevation (`osascript` on macOS, `pkexec` on Linux).
 - **`crates/beagle-ffi`** — C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding in third-party GUIs (Swift, Qt/C++, Electron, Flutter, or Tauri).
@@ -49,9 +50,13 @@ sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --eject
 # Flash Windows 7/10/11 for pure UEFI (GPT + FAT32 + auto WIM split + SHA-256 verify)
 sudo ./target/release/beagle flash Win11_25H2.iso /dev/disk4
 
-# Flash Windows 11 onto exFAT + 2 MiB UEFI ESP dual-partition layout (no WIM splitting;
-# supports unmodified >4 GiB install.wim / .esd files via Beagle's pure-Rust UEFI exFAT driver)
-sudo ./target/release/beagle flash --fs exfat --win-defaults --win-local-user marco Win11_25H2.iso /dev/disk4
+# Flash Windows 11 onto exFAT + 2 MiB dual-arch UEFI ESP (x64 & ARM64) with edition pre-selection & driver injection
+sudo ./target/release/beagle flash --fs exfat --win-defaults --win-local-user marco --win-edition-index 6 --win-driver ./nvme_vmd_drivers Win11_25H2.iso /dev/disk4
+
+# Create and manage a Ventoy-style Multi-Boot UEFI USB drive (exFAT + pure-Rust UEFI ISO menu)
+sudo ./target/release/beagle multiboot init /dev/disk4 --iso ubuntu-24.04.iso --iso debian-live.iso
+sudo ./target/release/beagle multiboot add /dev/disk4 fedora-workstation.iso
+./target/release/beagle multiboot list /dev/disk4
 
 # Flash Windows 11 with Rufus-style autounattend.xml bypasses on FAT32
 sudo ./target/release/beagle flash --win-defaults --win-local-user marco Win11_25H2.iso /dev/disk4

@@ -80,8 +80,22 @@ jobs:
           path: dist/*
 
   build-linux:
-    name: Package Linux x86_64 (tar.gz, .deb, .rpm, AppImage)
-    runs-on: ubuntu-latest
+    name: Package Linux ${{ matrix.arch }} (tar.gz, .deb, .rpm, AppImage)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            deb_arch: amd64
+            rpm_arch: x86_64
+            appimage_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            deb_arch: arm64
+            rpm_arch: aarch64
+            appimage_arch: aarch64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -117,7 +131,7 @@ jobs:
       - name: Download appimagetool
         run: |
           curl -fSL -o /tmp/appimagetool \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage"
           chmod +x /tmp/appimagetool
 
       - name: Package Linux tar.gz, .deb, .rpm, and AppImage
@@ -125,22 +139,22 @@ jobs:
           chmod +x packaging/scripts/*.sh
           packaging/scripts/package-linux-tarball.sh \
             --version "${{ steps.ver.outputs.version }}" \
-            --arch x86_64 \
+            --arch "${{ matrix.arch }}" \
             --bin-dir target/release \
             --out-dir dist
           packaging/scripts/package-deb.sh \
             --version "${{ steps.ver.outputs.version }}" \
-            --arch amd64 \
+            --arch "${{ matrix.deb_arch }}" \
             --bin-dir target/release \
             --out-dir dist
           packaging/scripts/package-rpm.sh \
             --version "${{ steps.ver.outputs.version }}" \
-            --arch x86_64 \
+            --arch "${{ matrix.rpm_arch }}" \
             --bin-dir target/release \
             --out-dir dist
           packaging/scripts/package-appimage.sh \
             --version "${{ steps.ver.outputs.version }}" \
-            --arch x86_64 \
+            --arch "${{ matrix.appimage_arch }}" \
             --bin-dir target/release \
             --appimagetool /tmp/appimagetool \
             --out-dir dist
@@ -155,7 +169,7 @@ jobs:
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.arch }}
           path: dist/*
 
   publish:

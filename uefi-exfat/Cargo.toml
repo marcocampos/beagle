@@ -5,7 +5,11 @@ name = "beagle-uefi-exfat"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Pure-Rust UEFI read-only exFAT filesystem driver and chainloader for Beagle"
+description = "Pure-Rust UEFI read-only exFAT filesystem driver, chainloader, and Multi-Boot menu for Beagle"
+
+[features]
+default = []
+multiboot = []
 
 [profile.release]
 opt-level = "z"

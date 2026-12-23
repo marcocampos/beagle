@@ -26,6 +26,18 @@ pub const EFI_SYSTEM_PARTITION_GUID: Uuid =
 /// Built reproducibly from `uefi-exfat/` via `cargo build --target x86_64-unknown-uefi --release`.
 pub const UEFI_EXFAT_BOOTX64_EFI: &[u8] = include_bytes!("uefi_exfat_bootx64.efi");
 
+/// Embedded pure-Rust AArch64 UEFI read-only exFAT driver + chainloader (`\EFI\BOOT\BOOTAA64.EFI`).
+/// Built reproducibly from `uefi-exfat/` via `cargo build --target aarch64-unknown-uefi --release`.
+pub const UEFI_EXFAT_BOOTAA64_EFI: &[u8] = include_bytes!("uefi_exfat_bootaa64.efi");
+
+/// Embedded pure-Rust x86_64 UEFI Multi-Boot Menu + Virtual ISO chainloader (`\EFI\BOOT\BOOTX64.EFI`).
+/// Built reproducibly from `uefi-exfat/` with `--features multiboot --target x86_64-unknown-uefi --release`.
+pub const UEFI_MULTIBOOT_BOOTX64_EFI: &[u8] = include_bytes!("uefi_multiboot_bootx64.efi");
+
+/// Embedded pure-Rust AArch64 UEFI Multi-Boot Menu + Virtual ISO chainloader (`\EFI\BOOT\BOOTAA64.EFI`).
+/// Built reproducibly from `uefi-exfat/` with `--features multiboot --target aarch64-unknown-uefi --release`.
+pub const UEFI_MULTIBOOT_BOOTAA64_EFI: &[u8] = include_bytes!("uefi_multiboot_bootaa64.efi");
+
 /// Target filesystem for partitioned `Iso` mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

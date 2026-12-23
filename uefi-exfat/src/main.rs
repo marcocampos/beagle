@@ -7,6 +7,9 @@ use core::panic::PanicInfo;
 use core::ptr;
 use core::slice;
 
+#[cfg(feature = "multiboot")]
+mod multiboot;
+
 // ============================================================================
 // UEFI 2.10 Minimal C ABI Types & Constants (x86_64 efiapi, zero dependencies)
 // ============================================================================
@@ -103,24 +106,43 @@ struct TableHeader {
 }
 
 #[repr(C)]
-struct SimpleTextOutputProtocol {
-    reset: extern "efiapi" fn(*mut Self, Boolean) -> Status,
-    output_string: extern "efiapi" fn(*mut Self, *const u16) -> Status,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InputKey {
+    pub scan_code: u16,
+    pub unicode_char: u16,
 }
 
 #[repr(C)]
-struct SystemTable {
+pub(crate) struct SimpleTextInputProtocol {
+    pub reset: extern "efiapi" fn(*mut Self, Boolean) -> Status,
+    pub read_key_stroke: extern "efiapi" fn(*mut Self, *mut InputKey) -> Status,
+    pub wait_for_key: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct SimpleTextOutputProtocol {
+    pub reset: extern "efiapi" fn(*mut Self, Boolean) -> Status,
+    pub output_string: extern "efiapi" fn(*mut Self, *const u16) -> Status,
+    pub _test_string: *const c_void,
+    pub _query_mode: *const c_void,
+    pub _set_mode: *const c_void,
+    pub set_attribute: extern "efiapi" fn(*mut Self, usize) -> Status,
+    pub clear_screen: extern "efiapi" fn(*mut Self) -> Status,
+}
+
+#[repr(C)]
+pub(crate) struct SystemTable {
     hdr: TableHeader,
     firmware_vendor: *const u16,
     firmware_revision: u32,
     console_in_handle: Handle,
-    con_in: *mut c_void,
+    pub con_in: *mut SimpleTextInputProtocol,
     console_out_handle: Handle,
-    con_out: *mut SimpleTextOutputProtocol,
+    pub con_out: *mut SimpleTextOutputProtocol,
     standard_error_handle: Handle,
     std_err: *mut SimpleTextOutputProtocol,
     runtime_services: *mut c_void,
-    boot_services: *mut BootServices,
+    pub boot_services: *mut BootServices,
 }
 
 #[repr(C)]
@@ -168,10 +190,15 @@ struct BootServices {
     _exit_boot_services: *const c_void,
     // Misc Services (27..30)
     _get_next_monotonic_count: *const c_void,
-    _stall: *const c_void,
+    pub stall: extern "efiapi" fn(usize) -> Status,
     _set_watchdog_timer: *const c_void,
     // DriverSupport Services (30..32)
-    _connect_controller: *const c_void,
+    pub connect_controller: extern "efiapi" fn(
+        Handle,
+        *const Handle,
+        *const DevicePathProtocol,
+        Boolean,
+    ) -> Status,
     _disconnect_controller: *const c_void,
     // Open and Close Protocol Services (32..35)
     _open_protocol: *const c_void,
@@ -213,11 +240,13 @@ struct BlockIoMedia {
 }
 
 #[repr(C)]
-struct BlockIoProtocol {
-    revision: u64,
-    media: *const BlockIoMedia,
-    reset: extern "efiapi" fn(*mut Self, Boolean) -> Status,
-    read_blocks: extern "efiapi" fn(*mut Self, u32, u64, usize, *mut c_void) -> Status,
+pub(crate) struct BlockIoProtocol {
+    pub revision: u64,
+    pub media: *const BlockIoMedia,
+    pub reset: extern "efiapi" fn(*mut Self, Boolean) -> Status,
+    pub read_blocks: extern "efiapi" fn(*mut Self, u32, u64, usize, *mut c_void) -> Status,
+    pub write_blocks: extern "efiapi" fn(*mut Self, u32, u64, usize, *const c_void) -> Status,
+    pub flush_blocks: extern "efiapi" fn(*mut Self) -> Status,
 }
 
 #[repr(C)]
@@ -1406,14 +1435,20 @@ extern "efiapi" fn efi_main(image_handle: Handle, st: *mut SystemTable) -> Statu
         }
     }
 
-    // 4. Chainload \EFI\BOOT\BOOTX64.EFI from the exFAT partition!
-    unsafe {
-        log_ascii(
-            con_out,
-            "[beagle] Mounted exFAT volume; chainloading \\EFI\\BOOT\\BOOTX64.EFI\r\n",
-        );
-    }
+    // 4. Chainload \EFI\BOOT\BOOTX64.EFI (x86_64) or \EFI\BOOT\BOOTAA64.EFI (aarch64) from exFAT!
+    #[cfg(target_arch = "aarch64")]
+    const BOOT_PATH_ASCII: &str = "\\EFI\\BOOT\\BOOTAA64.EFI";
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOOT_PATH_ASCII: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 
+    #[cfg(target_arch = "aarch64")]
+    const BOOT_PATH: &[u16] = &[
+        b'\\' as u16, b'E' as u16, b'F' as u16, b'I' as u16, b'\\' as u16, b'B' as u16,
+        b'O' as u16, b'O' as u16, b'T' as u16, b'\\' as u16, b'B' as u16, b'O' as u16,
+        b'O' as u16, b'T' as u16, b'A' as u16, b'A' as u16, b'6' as u16, b'4' as u16,
+        b'.' as u16, b'E' as u16, b'F' as u16, b'I' as u16, 0,
+    ];
+    #[cfg(not(target_arch = "aarch64"))]
     const BOOT_PATH: &[u16] = &[
         b'\\' as u16, b'E' as u16, b'F' as u16, b'I' as u16, b'\\' as u16, b'B' as u16,
         b'O' as u16, b'O' as u16, b'T' as u16, b'\\' as u16, b'B' as u16, b'O' as u16,
@@ -1421,35 +1456,59 @@ extern "efiapi" fn efi_main(image_handle: Handle, st: *mut SystemTable) -> Statu
         b'E' as u16, b'F' as u16, b'I' as u16, 0,
     ];
 
-    let full_dp = unsafe { build_file_device_path(bs, target_dp, BOOT_PATH) };
-    if full_dp.is_null() {
-        return EFI_OUT_OF_RESOURCES;
-    }
-
-    let mut child_handle: Handle = ptr::null_mut();
-    let load_st = unsafe {
-        ((*bs).load_image)(
-            0,
-            image_handle,
-            full_dp,
-            ptr::null(),
-            0,
-            &mut child_handle,
-        )
-    };
-    unsafe { free_mem(bs, full_dp as *mut c_void) };
-
-    if load_st != EFI_SUCCESS {
+    #[cfg(feature = "multiboot")]
+    {
         unsafe {
-            log_ascii(
-                con_out,
-                "[beagle] LoadImage failed for \\EFI\\BOOT\\BOOTX64.EFI\r\n",
-            );
+            multiboot::run_multiboot_menu(
+                image_handle,
+                st,
+                bs,
+                target_handle,
+                target_dp,
+                BOOT_PATH,
+                BOOT_PATH_ASCII,
+            )
         }
-        return load_st;
     }
 
-    unsafe { ((*bs).start_image)(child_handle, ptr::null_mut(), ptr::null_mut()) }
+    #[cfg(not(feature = "multiboot"))]
+    {
+        unsafe {
+            log_ascii(con_out, "[beagle] Mounted exFAT volume; chainloading ");
+            log_ascii(con_out, BOOT_PATH_ASCII);
+            log_ascii(con_out, "\r\n");
+        }
+
+        let full_dp = unsafe { build_file_device_path(bs, target_dp, BOOT_PATH) };
+        if full_dp.is_null() {
+            return EFI_OUT_OF_RESOURCES;
+        }
+
+        let mut child_handle: Handle = ptr::null_mut();
+        let load_st = unsafe {
+            ((*bs).load_image)(
+                0,
+                image_handle,
+                full_dp,
+                ptr::null(),
+                0,
+                &mut child_handle,
+            )
+        };
+        unsafe { free_mem(bs, full_dp as *mut c_void) };
+
+        if load_st != EFI_SUCCESS {
+            unsafe {
+                log_ascii(
+                    con_out,
+                    "[beagle] LoadImage failed for \\EFI\\BOOT\\BOOTX64.EFI\r\n",
+                );
+            }
+            return load_st;
+        }
+
+        unsafe { ((*bs).start_image)(child_handle, ptr::null_mut(), ptr::null_mut()) }
+    }
 }
 
 #[panic_handler]

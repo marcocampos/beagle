@@ -11,8 +11,9 @@ use crate::partition::fat32::{
     create_fat_file, ensure_dir_all, format_and_open_fat32, format_and_populate_uefi_esp,
 };
 use crate::partition::{
-    BiosBootTarget, IsoFilesystem, PartitionScheme, UEFI_EXFAT_BOOTX64_EFI,
-    create_dual_exfat_uefi_partitions, create_single_partition, install_fat32_bios_vbr,
+    BiosBootTarget, IsoFilesystem, PartitionScheme, UEFI_EXFAT_BOOTAA64_EFI,
+    UEFI_EXFAT_BOOTX64_EFI, create_dual_exfat_uefi_partitions, create_single_partition,
+    install_fat32_bios_vbr,
 };
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::windows::{extract_file_from_wim, split_wim, stage_windows_xp_usb_boot};
@@ -134,6 +135,11 @@ pub fn flash_iso(
             }
         }
     };
+
+    let mut driver_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if !options.win_driver_dirs.is_empty() {
+        driver_files = collect_driver_files(&options.win_driver_dirs)?;
+    }
 
     if effective_fs == IsoFilesystem::Exfat {
         if options.target_system == TargetSystem::Bios || image.kind == ImageKind::WindowsXpIso {
@@ -440,6 +446,46 @@ pub fn flash_iso(
         }
     }
 
+    // Inject Windows storage/Wi-Fi/NIC drivers into `$WinPEDriver$` (auto-loaded by Windows Setup)
+    if !driver_files.is_empty() {
+        let mut drv_bytes: u64 = 0;
+        for (rel_dest, host_src) in &driver_files {
+            cancel.check()?;
+            let mut src = std::fs::File::open(host_src)?;
+            let mut dst = create_fat_file(&fs, rel_dest)?;
+            let mut h = options.verify.then(Sha256::new);
+            let mut fsize: u64 = 0;
+            loop {
+                let n = src.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&copy_buf[..n])?;
+                if let Some(ref mut hasher) = h {
+                    hasher.update(&copy_buf[..n]);
+                }
+                fsize += n as u64;
+                drv_bytes += n as u64;
+            }
+            dst.flush()?;
+            if let Some(hasher) = h {
+                expected_files.push(ExpectedFatFile {
+                    path: rel_dest.clone(),
+                    size: fsize,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&hasher.finalize())),
+                });
+            }
+        }
+        bytes_written += drv_bytes;
+        progress.on_event(ProgressEvent::Warning {
+            message: format!(
+                "Injected {} driver file(s) ({} bytes) into $WinPEDriver$",
+                driver_files.len(),
+                drv_bytes
+            ),
+        });
+    }
+
     // Windows XP / Server 2003 Legacy BIOS boot staging:
     // Stage NTLDR, NTDETECT.COM, BOOTFONT.BIN, patched TXTSETUP.SIF, and `\$WIN_NT$.~BT\`
     // boot-phase files so `SETUPLDR.BIN` boots XP Setup cleanly from USB-HDD.
@@ -726,6 +772,41 @@ fn flash_iso_exfat(
         }
     }
 
+    // Inject Windows storage/Wi-Fi/NIC drivers into `$WinPEDriver$` on exFAT
+    if !options.win_driver_dirs.is_empty() {
+        let driver_files = collect_driver_files(&options.win_driver_dirs)?;
+        let mut drv_bytes: u64 = 0;
+        for (rel_dest, host_src) in &driver_files {
+            cancel.check()?;
+            let mut src = std::fs::File::open(host_src)?;
+            let mut h = options.verify.then(Sha256::new);
+            let fsize =
+                exfat.write_file_from_reader(rel_dest, &mut src, &mut copy_buf, |chunk| {
+                    cancel.check()?;
+                    if let Some(ref mut hasher) = h {
+                        hasher.update(chunk);
+                    }
+                    Ok(())
+                })?;
+            drv_bytes += fsize;
+            if let Some(hasher) = h {
+                expected_files.push(ExpectedFatFile {
+                    path: rel_dest.clone(),
+                    size: fsize,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&hasher.finalize())),
+                });
+            }
+        }
+        bytes_written += drv_bytes;
+        progress.on_event(ProgressEvent::Warning {
+            message: format!(
+                "Injected {} driver file(s) ({} bytes) into $WinPEDriver$",
+                driver_files.len(),
+                drv_bytes
+            ),
+        });
+    }
+
     // 4. Finalize exFAT metadata (directories, Allocation Bitmap, Up-Case Table, FAT, Boot Regions)
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Flushing,
@@ -733,15 +814,21 @@ fn flash_iso_exfat(
     });
     exfat.finish()?;
 
-    // 5. Format Partition 2 (2 MiB FAT12 UEFI ESP) and install UEFI exFAT chainloader
+    // 5. Format Partition 2 (2 MiB FAT12 UEFI ESP) and install dual-arch UEFI exFAT chainloaders
+    let esp_aa64 = if custom_efi.is_some() {
+        None
+    } else {
+        Some(UEFI_EXFAT_BOOTAA64_EFI)
+    };
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::InstallingBootloader,
         message: format!(
-            "Installing UEFI exFAT chainloader ({} bytes) onto 2 MiB EFI System Partition",
-            esp_efi_bytes.len()
+            "Installing UEFI exFAT chainloaders (x64: {} bytes, aa64: {} bytes) onto 2 MiB EFI System Partition",
+            esp_efi_bytes.len(),
+            esp_aa64.map_or(0, |b| b.len())
         ),
     });
-    format_and_populate_uefi_esp(&mut *handle, &dual.esp, esp_efi_bytes)?;
+    format_and_populate_uefi_esp(&mut *handle, &dual.esp, esp_efi_bytes, esp_aa64, "UEFI_EXFAT")?;
 
     handle.sync_all_data()?;
     drop(handle);
@@ -782,4 +869,50 @@ fn is_valid_uefi_app_pe(buf: &[u8]) -> bool {
     }
     let subsystem = u16::from_le_bytes([buf[pe_off + 24 + 68], buf[pe_off + 24 + 69]]);
     subsystem == 10
+}
+
+fn collect_driver_files(dirs: &[std::path::PathBuf]) -> Result<Vec<(String, std::path::PathBuf)>> {
+    let mut out = Vec::new();
+    for root in dirs {
+        if !root.exists() {
+            return Err(BeagleError::PlatformError(format!(
+                "Windows driver path '{}' does not exist",
+                root.display()
+            )));
+        }
+        let base_name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("driver");
+        if root.is_file() {
+            out.push((format!("$WinPEDriver$/{base_name}"), root.clone()));
+        } else if root.is_dir() {
+            walk_driver_dir(root, &format!("$WinPEDriver$/{base_name}"), &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+fn walk_driver_dir(
+    dir: &std::path::Path,
+    prefix: &str,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let dest = format!("{prefix}/{name}");
+        if path.is_dir() {
+            walk_driver_dir(&path, &dest, out)?;
+        } else if path.is_file() {
+            out.push((dest, path));
+        }
+    }
+    Ok(())
 }

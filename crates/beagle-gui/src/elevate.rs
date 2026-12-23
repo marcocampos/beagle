@@ -1,8 +1,9 @@
 use beagle_core::{
-    CancelToken, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker, DownloadOptions,
-    DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashReport, FlashStage, FnProgress,
-    FreeDosOptions, FreeDosReport, IsoDownloader, IsoFilesystem, PartitionScheme, ProgressEvent,
-    TargetSystem, create_freedos_usb, default_backend,
+    CancelToken, DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker,
+    DownloadOptions, DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashReport, FlashStage,
+    FnProgress, FreeDosOptions, FreeDosReport, IsoDownloader, IsoFilesystem, MultiBootInitOptions,
+    MultiBootReport, PartitionScheme, ProgressEvent, TargetSystem, add_multiboot_iso,
+    create_freedos_usb, default_backend, init_multiboot_usb,
 };
 use eframe::egui;
 #[cfg(target_os = "macos")]
@@ -35,6 +36,16 @@ pub enum GuiJob {
     FreeDos {
         target: String,
         options: FreeDosOptions,
+    },
+    MultiBootInit {
+        target: String,
+        options: MultiBootInitOptions,
+    },
+    MultiBootAdd {
+        target: String,
+        iso: PathBuf,
+        verify: bool,
+        allow_unsafe: bool,
     },
 }
 
@@ -150,6 +161,14 @@ pub fn build_cli_args(job: &GuiJob) -> Vec<String> {
                 args.push("--win-local-user".into());
                 args.push(user.trim().to_string());
             }
+            if let Some(idx) = options.windows_unattend.image_index {
+                args.push("--win-edition-index".into());
+                args.push(idx.to_string());
+            }
+            for drv in &options.win_driver_dirs {
+                args.push("--win-driver".into());
+                args.push(drv.to_string_lossy().into_owned());
+            }
             if let Some(mib) = options.persist_mib {
                 args.push("--persist-mib".into());
                 args.push(mib.to_string());
@@ -206,6 +225,44 @@ pub fn build_cli_args(job: &GuiJob) -> Vec<String> {
                 args.push("--allow-unsafe".into());
             }
             args.push(target.clone());
+        }
+        GuiJob::MultiBootInit { target, options } => {
+            args.push("multiboot".into());
+            args.push("init".into());
+            args.push("--yes".into());
+            args.push("--label".into());
+            args.push(options.volume_label.clone());
+            for iso in &options.initial_isos {
+                args.push("--iso".into());
+                args.push(iso.to_string_lossy().into_owned());
+            }
+            if !options.verify {
+                args.push("--no-verify".into());
+            }
+            if options.eject {
+                args.push("--eject".into());
+            }
+            if options.safety.allow_unsafe_target {
+                args.push("--allow-unsafe".into());
+            }
+            args.push(target.clone());
+        }
+        GuiJob::MultiBootAdd {
+            target,
+            iso,
+            verify,
+            allow_unsafe,
+        } => {
+            args.push("multiboot".into());
+            args.push("add".into());
+            if !verify {
+                args.push("--no-verify".into());
+            }
+            if *allow_unsafe {
+                args.push("--allow-unsafe".into());
+            }
+            args.push(target.clone());
+            args.push(iso.to_string_lossy().into_owned());
         }
     }
     args
@@ -317,6 +374,48 @@ fn run_in_process(job: &GuiJob, cancel: &CancelToken, send: &(dyn Fn(JobUpdate) 
             match create_freedos_usb(backend.as_ref(), target, options, &reporter, cancel) {
                 Ok(rep) => {
                     let (summary, detail) = format_freedos_report(&rep);
+                    send(JobUpdate::Finished {
+                        summary,
+                        detail,
+                        passed: true,
+                    });
+                }
+                Err(e) => send(JobUpdate::Failed(e.to_string())),
+            }
+        }
+        GuiJob::MultiBootInit { target, options } => {
+            match init_multiboot_usb(backend.as_ref(), target, options, &reporter, cancel) {
+                Ok(rep) => {
+                    let (summary, detail) = format_multiboot_report(&rep);
+                    send(JobUpdate::Finished {
+                        summary,
+                        detail,
+                        passed: true,
+                    });
+                }
+                Err(e) => send(JobUpdate::Failed(e.to_string())),
+            }
+        }
+        GuiJob::MultiBootAdd {
+            target,
+            iso,
+            verify,
+            allow_unsafe,
+        } => {
+            let safety = DeviceSafetyPolicy {
+                allow_unsafe_target: *allow_unsafe,
+            };
+            match add_multiboot_iso(
+                backend.as_ref(),
+                target,
+                iso,
+                &safety,
+                *verify,
+                &reporter,
+                cancel,
+            ) {
+                Ok(rep) => {
+                    let (summary, detail) = format_multiboot_report(&rep);
                     send(JobUpdate::Finished {
                         summary,
                         detail,
@@ -557,6 +656,17 @@ fn emit_final_json_report(job: &GuiJob, all_output: &str, send: &dyn Fn(JobUpdat
                     return;
                 }
             }
+            GuiJob::MultiBootInit { .. } | GuiJob::MultiBootAdd { .. } => {
+                if let Ok(rep) = serde_json::from_str::<MultiBootReport>(tail) {
+                    let (summary, detail) = format_multiboot_report(&rep);
+                    send(JobUpdate::Finished {
+                        summary,
+                        detail,
+                        passed: true,
+                    });
+                    return;
+                }
+            }
         }
     }
 
@@ -671,6 +781,25 @@ fn format_freedos_report(rep: &FreeDosReport) -> (String, String) {
         } else {
             "Custom FreeDOS system files"
         },
+        if rep.verified {
+            "SHA-256 verified"
+        } else {
+            "Unverified"
+        }
+    );
+    (summary, detail)
+}
+
+fn format_multiboot_report(rep: &MultiBootReport) -> (String, String) {
+    let summary = format!(
+        "Multi-Boot USB '{}' ready ({} ISO(s), {:.1}s)",
+        rep.volume_label,
+        rep.isos_written.len(),
+        rep.elapsed_ms as f64 / 1000.0
+    );
+    let detail = format!(
+        "{} • {}",
+        format_bytes_human(rep.bytes_written),
         if rep.verified {
             "SHA-256 verified"
         } else {

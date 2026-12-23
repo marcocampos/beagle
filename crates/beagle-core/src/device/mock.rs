@@ -45,6 +45,30 @@ impl MockDevice {
             backing_file: path,
         })
     }
+
+    /// Opens an existing file-backed virtual USB image without truncating it.
+    pub fn open_existing(id: &str, backing_file: impl AsRef<Path>) -> Result<Self> {
+        let path = backing_file.as_ref().to_path_buf();
+        let meta = std::fs::metadata(&path)?;
+        let info = BlockDevice {
+            id: id.to_string(),
+            device_path: path.clone(),
+            raw_path: path.clone(),
+            name: format!("Mock USB Drive ({id})"),
+            size_bytes: meta.len(),
+            sector_size: 512,
+            bus_type: BusType::Usb,
+            is_removable: true,
+            is_system: false,
+            is_read_only: false,
+            is_virtual: false,
+            mount_points: Vec::new(),
+        };
+        Ok(Self {
+            info,
+            backing_file: path,
+        })
+    }
 }
 
 /// In-memory `DeviceBackend` managing one or more `MockDevice`s.

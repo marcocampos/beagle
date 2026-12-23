@@ -7,7 +7,7 @@ use beagle_core::{
     BlockDevice, CancelToken, CatalogEntry, DeviceEvent, DeviceSafetyPolicy, DiskCheckMode,
     DiskCheckOptions, DistroId, DownloadOptions, DownloadQuery, FlashMode, FlashOptions,
     FlashStage, FreeDosOptions, ImageInfo, ImageKind, IsoArch, IsoDownloader, IsoFilesystem,
-    PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions,
+    MultiBootInitOptions, PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use elevate::{GuiJob, JobUpdate, format_bytes_human, is_root, spawn_download_job, spawn_job};
@@ -46,6 +46,7 @@ fn main() -> eframe::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Flash,
+    MultiBoot,
     Download,
     Check,
     FreeDos,
@@ -111,6 +112,8 @@ struct BeagleApp {
     win_disable_privacy: bool,
     win_disable_bitlocker: bool,
     win_local_user: String,
+    win_edition_index: Option<u32>,
+    win_driver_dirs: Vec<PathBuf>,
     // Live Linux Persistence
     enable_persistence: bool,
     persist_use_all_free: bool,
@@ -127,6 +130,12 @@ struct BeagleApp {
     freedos_extra_paths: Vec<PathBuf>,
     freedos_verify: bool,
     freedos_eject: bool,
+
+    // Multi-Boot tab state
+    mb_label: String,
+    mb_initial_isos: Vec<PathBuf>,
+    mb_verify: bool,
+    mb_eject: bool,
 
     // Official ISO Downloader tab state
     catalog: Vec<CatalogEntry>,
@@ -188,6 +197,8 @@ impl BeagleApp {
             win_disable_privacy: false,
             win_disable_bitlocker: false,
             win_local_user: String::new(),
+            win_edition_index: None,
+            win_driver_dirs: Vec::new(),
             enable_persistence: false,
             persist_use_all_free: false,
             persist_mib: 4096,
@@ -201,6 +212,11 @@ impl BeagleApp {
             freedos_extra_paths: Vec::new(),
             freedos_verify: true,
             freedos_eject: false,
+
+            mb_label: "BEAGLE_MB".into(),
+            mb_initial_isos: Vec::new(),
+            mb_verify: true,
+            mb_eject: false,
 
             catalog: IsoDownloader::catalog(),
             selected_catalog_idx: 0,
@@ -782,6 +798,65 @@ impl BeagleApp {
                                     .hint_text("Optional (e.g. admin)"),
                             );
                         });
+
+                        let editions = self
+                            .image_info
+                            .as_ref()
+                            .map(|i| i.windows_editions.clone())
+                            .unwrap_or_default();
+                        if !editions.is_empty() {
+                            ui.add_space(4.0);
+                            let selected_ed_label = match self.win_edition_index {
+                                None => "Ask during Setup (default)".to_string(),
+                                Some(idx) => editions
+                                    .iter()
+                                    .find(|e| e.index == idx)
+                                    .map(|e| format!("[{}] {}", e.index, e.name))
+                                    .unwrap_or_else(|| format!("Edition #{idx}")),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label("Windows Edition:");
+                                egui::ComboBox::from_id_salt("win_edition_combo")
+                                    .width(240.0)
+                                    .selected_text(selected_ed_label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.win_edition_index,
+                                            None,
+                                            "Ask during Setup (default)",
+                                        );
+                                        for ed in &editions {
+                                            ui.selectable_value(
+                                                &mut self.win_edition_index,
+                                                Some(ed.index),
+                                                format!("[{}] {}", ed.index, ed.name),
+                                            );
+                                        }
+                                    });
+                            });
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Inject drivers ($WinPEDriver$):");
+                            if ui.small_button("Add Driver Folder...").clicked()
+                                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                && !self.win_driver_dirs.contains(&dir)
+                            {
+                                self.win_driver_dirs.push(dir);
+                            }
+                            if !self.win_driver_dirs.is_empty() && ui.small_button("Clear").clicked()
+                            {
+                                self.win_driver_dirs.clear();
+                            }
+                        });
+                        for drv in &self.win_driver_dirs {
+                            ui.label(
+                                RichText::new(format!("  • {}", drv.display()))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                        }
                     });
                 });
         }
@@ -843,6 +918,7 @@ impl BeagleApp {
                     .then(|| self.win_local_user.trim().to_string()),
                 disable_privacy_questions: self.win_disable_privacy,
                 disable_bitlocker: self.win_disable_bitlocker,
+                image_index: self.win_edition_index,
             };
             if let Err(e) = unattend.validate() {
                 self.banner_result = Some((false, "Invalid Windows option".into(), e.to_string()));
@@ -862,6 +938,7 @@ impl BeagleApp {
                     allow_unsafe_target: self.allow_unsafe,
                 },
                 windows_unattend: unattend,
+                win_driver_dirs: self.win_driver_dirs.clone(),
                 persist_mib: self.enable_persistence.then_some(if self.persist_use_all_free {
                     0
                 } else {
@@ -891,6 +968,133 @@ impl BeagleApp {
                     options,
                 },
             });
+        }
+    }
+
+    fn render_multiboot_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, enabled: bool) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Beagle Multi-Boot UEFI USB (Ventoy-style)").strong());
+                ui.add_space(4.0);
+                ui.weak(
+                    "Formats the USB drive once (exFAT + dual-arch UEFI Menu ESP) so you can carry \
+                     multiple Linux & utility ISOs on a single drive and pick which to boot.",
+                );
+                ui.add_space(8.0);
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Volume label:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.mb_label)
+                                .desired_width(180.0)
+                                .hint_text("BEAGLE_MB"),
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Initial ISO files (/isos/):").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.mb_initial_isos.is_empty() && ui.small_button("Clear").clicked()
+                            {
+                                self.mb_initial_isos.clear();
+                            }
+                            if ui.small_button("Add ISO(s)...").clicked()
+                                && let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter("ISO Images", &["iso"])
+                                    .pick_files()
+                            {
+                                for p in paths {
+                                    if !self.mb_initial_isos.contains(&p) {
+                                        self.mb_initial_isos.push(p);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if self.mb_initial_isos.is_empty() {
+                        ui.weak("Optional — you can also drop .iso files into /isos/ later.");
+                    } else {
+                        for p in &self.mb_initial_isos {
+                            ui.label(
+                                RichText::new(format!("  • {}", p.display()))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.mb_verify, "Verify SHA-256");
+                        ui.checkbox(&mut self.mb_eject, "Eject when done");
+                    });
+                });
+            });
+
+        ui.add_space(8.0);
+        let can_target = enabled && self.selected_device().is_some();
+
+        let init_btn = egui::Button::new(RichText::new("INITIALIZE MULTI-BOOT USB").strong().size(14.5))
+            .min_size(Vec2::new(ui.available_width(), 34.0));
+        if ui.add_enabled(can_target, init_btn).clicked() {
+            let dev = self.selected_device().unwrap().clone();
+            let label = if self.mb_label.trim().is_empty() {
+                "BEAGLE_MB".to_string()
+            } else {
+                self.mb_label.trim().to_string()
+            };
+            let options = MultiBootInitOptions {
+                volume_label: label.clone(),
+                initial_isos: self.mb_initial_isos.clone(),
+                verify: self.mb_verify,
+                eject: self.mb_eject,
+                safety: DeviceSafetyPolicy {
+                    allow_unsafe_target: self.allow_unsafe,
+                },
+            };
+            self.pending_confirm = Some(PendingConfirmation {
+                title: "Confirm Multi-Boot USB Initialization".into(),
+                summary_lines: vec![
+                    format!(
+                        "Target: {} ({}, {})",
+                        dev.device_path.display(),
+                        dev.name,
+                        format_bytes_human(dev.size_bytes)
+                    ),
+                    format!(
+                        "Action: Format exFAT '{}' + UEFI Multi-Boot Menu ({} initial ISO(s))",
+                        label,
+                        options.initial_isos.len()
+                    ),
+                    "ALL EXISTING DATA ON THIS DEVICE WILL BE PERMANENTLY ERASED.".into(),
+                ],
+                job: GuiJob::MultiBootInit {
+                    target: dev.device_path.to_string_lossy().into_owned(),
+                    options,
+                },
+            });
+        }
+
+        ui.add_space(6.0);
+        let add_btn = egui::Button::new(RichText::new("ADD ISO TO EXISTING MULTI-BOOT USB...").size(13.0))
+            .min_size(Vec2::new(ui.available_width(), 30.0));
+        if ui.add_enabled(can_target, add_btn).clicked()
+            && let Some(iso) = rfd::FileDialog::new()
+                .add_filter("ISO Images", &["iso"])
+                .pick_file()
+        {
+            let dev = self.selected_device().unwrap().clone();
+            let job = GuiJob::MultiBootAdd {
+                target: dev.device_path.to_string_lossy().into_owned(),
+                iso,
+                verify: self.mb_verify,
+                allow_unsafe: self.allow_unsafe,
+            };
+            self.start_confirmed_job(job, ctx);
         }
     }
 
@@ -1369,7 +1573,8 @@ impl eframe::App for BeagleApp {
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!is_running, |ui| {
                         ui.selectable_value(&mut self.tab, ActiveTab::Flash, "Flash ISO");
-                        ui.selectable_value(&mut self.tab, ActiveTab::Download, "Download ISO");
+                        ui.selectable_value(&mut self.tab, ActiveTab::MultiBoot, "Multi-Boot");
+                        ui.selectable_value(&mut self.tab, ActiveTab::Download, "Download");
                         ui.selectable_value(&mut self.tab, ActiveTab::Check, "Disk Check");
                         ui.selectable_value(&mut self.tab, ActiveTab::FreeDos, "FreeDOS");
                     });
@@ -1442,6 +1647,7 @@ impl eframe::App for BeagleApp {
                 }
                 match self.tab {
                     ActiveTab::Flash => self.render_flash_tab(ui, ctx, !is_running),
+                    ActiveTab::MultiBoot => self.render_multiboot_tab(ui, ctx, !is_running),
                     ActiveTab::Download => self.render_download_tab(ui, ctx, !is_running),
                     ActiveTab::Check => self.render_check_tab(ui, !is_running),
                     ActiveTab::FreeDos => self.render_freedos_tab(ui, !is_running),
@@ -1491,7 +1697,9 @@ mod tests {
                     local_account: Some("marco".into()),
                     disable_privacy_questions: true,
                     disable_bitlocker: true,
+                    image_index: Some(6),
                 },
+                win_driver_dirs: vec![PathBuf::from("/drivers/nvme")],
                 persist_mib: Some(4096),
                 persist_label: Some("writable".into()),
                 ..Default::default()
@@ -1504,6 +1712,10 @@ mod tests {
         assert!(args.contains(&"--win-bypass-hw".to_string()));
         assert!(args.contains(&"--win-local-user".to_string()));
         assert!(args.contains(&"marco".to_string()));
+        assert!(args.contains(&"--win-edition-index".to_string()));
+        assert!(args.contains(&"6".to_string()));
+        assert!(args.contains(&"--win-driver".to_string()));
+        assert!(args.contains(&"/drivers/nvme".to_string()));
         assert!(args.contains(&"--persist-mib".to_string()));
         assert!(args.contains(&"4096".to_string()));
         assert_eq!(args.last().unwrap(), "/dev/disk4");

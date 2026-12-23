@@ -62,6 +62,10 @@ pub struct FlashOptions {
     /// Optional Windows 10/11 unattended installation & bypass options (`autounattend.xml`).
     #[serde(default)]
     pub windows_unattend: WindowsUnattendOptions,
+    /// Optional host directories/files containing Windows storage/Wi-Fi/NIC drivers to inject into
+    /// `$WinPEDriver$` on the target USB volume (auto-loaded by Windows Setup).
+    #[serde(default)]
+    pub win_driver_dirs: Vec<PathBuf>,
     /// Optional Live Linux persistent ext4 partition size in MiB appended after raw hybrid ISO flashing
     /// (`Some(0)` uses all remaining free space on the USB drive; `None` disables persistence).
     #[serde(default)]
@@ -86,6 +90,7 @@ impl Default for FlashOptions {
             iso_filesystem: IsoFilesystem::Auto,
             uefi_esp_efi_override: None,
             windows_unattend: WindowsUnattendOptions::default(),
+            win_driver_dirs: Vec::new(),
             persist_mib: None,
             persist_label: None,
         }

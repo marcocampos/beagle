@@ -6,7 +6,8 @@ pub mod xp;
 pub use unattend::WindowsUnattendOptions;
 pub use wim::{
     FLAG_HEADER_SPANNED, RESHDR_DISK_SIZE, RESHDR_FLAG_METADATA, ResHdrShort, WIM_HEADER_SIZE,
-    WIM_MAGIC, WimHeader, WimLookupEntry, WimSplitResult, split_wim, swm_part_filename,
+    WIM_MAGIC, WimEditionInfo, WimHeader, WimLookupEntry, WimSplitResult, inspect_wim_editions,
+    parse_wim_xml_editions, split_wim, swm_part_filename,
 };
 pub use wim_extract::{
     WimCompression, extract_file_from_wim, lzms_decompress_chunk, xpress_decompress_chunk,

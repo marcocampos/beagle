@@ -1030,4 +1030,402 @@ impl<'a> ExFatReader<'a> {
         })?;
         Ok(out)
     }
+
+    /// Lists entries inside `rel_path` (empty string or `"/"` lists the root directory).
+    pub fn list_dir(&mut self, rel_path: &str) -> Result<Vec<ExFatDirEntryInfo>> {
+        let trimmed = rel_path.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return self.list_dir_cluster(self.root_first_cluster, false, None);
+        }
+        let dir = self.lookup(trimmed)?;
+        if !dir.is_dir {
+            return Err(BeagleError::FilesystemError(format!(
+                "'{rel_path}' is not a directory on exFAT"
+            )));
+        }
+        self.list_dir_cluster(dir.first_cluster, dir.no_fat_chain, Some(dir.data_length))
+    }
+
+    /// Reads the exFAT Volume Label (`0x83`) and Allocation Bitmap (`0x81`) to report
+    /// `(volume_label, total_bytes, free_bytes)`.
+    pub fn volume_stats(&mut self) -> Result<(Option<String>, u64, u64)> {
+        let raw = self.read_chain_all(self.root_first_cluster, None, false)?;
+        let mut label: Option<String> = None;
+        let mut bm_info: Option<(u32, u64)> = None;
+
+        let mut i = 0usize;
+        while i + 32 <= raw.len() {
+            let etype = raw[i];
+            if etype == 0x00 {
+                break;
+            }
+            if etype == ENTRY_TYPE_VOLUME_LABEL {
+                let len = (raw[i + 1] as usize).min(11);
+                let mut u16s = Vec::with_capacity(len);
+                for j in 0..len {
+                    u16s.push(u16::from_le_bytes([raw[i + 2 + j * 2], raw[i + 3 + j * 2]]));
+                }
+                let s = String::from_utf16_lossy(&u16s);
+                if !s.is_empty() {
+                    label = Some(s);
+                }
+            } else if etype == ENTRY_TYPE_ALLOC_BITMAP && (raw[i + 1] & 0x01) == 0 {
+                let cl = u32::from_le_bytes(raw[i + 20..i + 24].try_into().unwrap());
+                let sz = u64::from_le_bytes(raw[i + 24..i + 32].try_into().unwrap());
+                bm_info = Some((cl, sz));
+            }
+            i += 32;
+        }
+
+        let total_bytes = self.geom.cluster_count as u64 * self.geom.cluster_size as u64;
+        let free_bytes = if let Some((bm_cl, bm_sz)) = bm_info {
+            let bm = self.read_chain_all(bm_cl, Some(bm_sz), false)?;
+            let mut used: u64 = 0;
+            for c in 0..self.geom.cluster_count as usize {
+                let byte_idx = c / 8;
+                let bit = c % 8;
+                if byte_idx < bm.len() && (bm[byte_idx] & (1u8 << bit)) != 0 {
+                    used += 1;
+                }
+            }
+            (self.geom.cluster_count as u64).saturating_sub(used) * self.geom.cluster_size as u64
+        } else {
+            0
+        };
+        Ok((label, total_bytes, free_bytes))
+    }
+}
+
+/// Appends a new file into an existing directory (e.g. `"isos"`) on an existing exFAT volume
+/// in-place without erasing any existing files.
+#[allow(clippy::too_many_arguments)]
+pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
+    handle: &mut dyn DeviceHandle,
+    layout: &PartitionLayout,
+    dir_path: &str,
+    filename: &str,
+    file_size: u64,
+    reader: &mut R,
+    mut on_chunk: F,
+) -> Result<u64> {
+    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+        return Err(BeagleError::FilesystemError(format!(
+            "invalid exFAT filename '{filename}'"
+        )));
+    }
+
+    let mut io = AlignedPartitionIo::new(handle, layout);
+    let mut vbr = [0u8; 512];
+    io.seek(SeekFrom::Start(0))?;
+    io.read_exact(&mut vbr)?;
+    if &vbr[3..11] != EXFAT_OEM_NAME {
+        return Err(BeagleError::FilesystemError(
+            "target partition is not a valid exFAT volume".into(),
+        ));
+    }
+
+    let sector_shift = vbr[108];
+    let spc_shift = vbr[109];
+    let sector_size = 1u32 << sector_shift;
+    let sectors_per_cluster = 1u32 << spc_shift;
+    let cluster_size = sector_size * sectors_per_cluster;
+    let geom = ExFatGeometry {
+        sector_size,
+        sector_shift,
+        sectors_per_cluster,
+        spc_shift,
+        cluster_size,
+        partition_offset_lba: u64::from_le_bytes(vbr[64..72].try_into().unwrap()),
+        volume_length_sectors: u64::from_le_bytes(vbr[72..80].try_into().unwrap()),
+        fat_offset_sectors: u32::from_le_bytes(vbr[80..84].try_into().unwrap()),
+        fat_length_sectors: u32::from_le_bytes(vbr[84..88].try_into().unwrap()),
+        cluster_heap_offset_sectors: u32::from_le_bytes(vbr[88..92].try_into().unwrap()),
+        cluster_count: u32::from_le_bytes(vbr[92..96].try_into().unwrap()),
+    };
+    let root_first_cluster = u32::from_le_bytes(vbr[96..100].try_into().unwrap());
+    let heap_byte_off = geom.cluster_heap_offset_sectors as u64 * geom.sector_size as u64;
+    io.align_to_data_offset(heap_byte_off)?;
+
+    let fat_base = geom.fat_offset_sectors as u64 * geom.sector_size as u64;
+
+    let read_fat_entry = |io: &mut AlignedPartitionIo<'_>, cl: u32| -> Result<u32> {
+        io.seek(SeekFrom::Start(fat_base + cl as u64 * 4))?;
+        let mut raw = [0u8; 4];
+        io.read_exact(&mut raw)?;
+        Ok(u32::from_le_bytes(raw))
+    };
+    let write_fat_entry = |io: &mut AlignedPartitionIo<'_>, cl: u32, val: u32| -> Result<()> {
+        io.seek(SeekFrom::Start(fat_base + cl as u64 * 4))?;
+        io.write_all(&val.to_le_bytes())?;
+        Ok(())
+    };
+    let read_chain_clusters =
+        |io: &mut AlignedPartitionIo<'_>, first: u32, no_fat: bool, byte_len: Option<u64>| -> Result<Vec<u32>> {
+            if first < 2 {
+                return Ok(Vec::new());
+            }
+            let max_cls = byte_len
+                .map(|b| b.div_ceil(cluster_size as u64) as usize)
+                .unwrap_or(geom.cluster_count as usize);
+            let mut cls = Vec::new();
+            let mut cur = first;
+            while cls.len() < max_cls {
+                cls.push(cur);
+                if no_fat {
+                    cur += 1;
+                } else {
+                    let nxt = read_fat_entry(io, cur)?;
+                    if !(2..0xFFFF_FFF8).contains(&nxt) || nxt >= geom.cluster_count + 2 {
+                        break;
+                    }
+                    cur = nxt;
+                }
+            }
+            Ok(cls)
+        };
+    let read_clusters_bytes = |io: &mut AlignedPartitionIo<'_>, cls: &[u32]| -> Result<Vec<u8>> {
+        let mut out = vec![0u8; cls.len() * cluster_size as usize];
+        for (idx, &cl) in cls.iter().enumerate() {
+            io.seek(SeekFrom::Start(geom.cluster_byte_offset(cl)))?;
+            let start = idx * cluster_size as usize;
+            io.read_exact(&mut out[start..start + cluster_size as usize])?;
+        }
+        Ok(out)
+    };
+
+    // 1. Read root directory to find Allocation Bitmap (0x81) and target directory entry
+    let root_cls = read_chain_clusters(&mut io, root_first_cluster, false, None)?;
+    let root_raw = read_clusters_bytes(&mut io, &root_cls)?;
+
+    let mut bm_first_cl: Option<u32> = None;
+    let mut bm_len: u64 = 0;
+    let mut target_dir_info: Option<(u32, u64, bool, usize)> = None; // (first_cl, data_len, no_fat, root_set_byte_off)
+    let want_dir = dir_path.trim().trim_matches('/');
+
+    let mut i = 0usize;
+    while i + 32 <= root_raw.len() {
+        let etype = root_raw[i];
+        if etype == 0x00 {
+            break;
+        }
+        if etype == ENTRY_TYPE_ALLOC_BITMAP && (root_raw[i + 1] & 0x01) == 0 {
+            bm_first_cl = Some(u32::from_le_bytes(root_raw[i + 20..i + 24].try_into().unwrap()));
+            bm_len = u64::from_le_bytes(root_raw[i + 24..i + 32].try_into().unwrap());
+            i += 32;
+            continue;
+        }
+        if etype == ENTRY_TYPE_FILE {
+            let sc = root_raw[i + 1] as usize;
+            let set_len = (1 + sc) * 32;
+            if sc >= 2 && i + set_len <= root_raw.len() {
+                let attrs = u16::from_le_bytes([root_raw[i + 4], root_raw[i + 5]]);
+                let s = &root_raw[i + 32..i + 64];
+                if s[0] == ENTRY_TYPE_STREAM_EXT && (attrs & ATTR_DIRECTORY) != 0 {
+                    let nlen = s[3] as usize;
+                    let mut utf16 = Vec::with_capacity(nlen);
+                    for s_idx in 1..sc {
+                        let ne = &root_raw[i + (1 + s_idx) * 32..i + (2 + s_idx) * 32];
+                        if ne[0] != ENTRY_TYPE_FILE_NAME {
+                            break;
+                        }
+                        for j in 0..15 {
+                            if utf16.len() >= nlen {
+                                break;
+                            }
+                            utf16.push(u16::from_le_bytes([ne[2 + j * 2], ne[3 + j * 2]]));
+                        }
+                    }
+                    let name = String::from_utf16_lossy(&utf16);
+                    if !want_dir.is_empty() && name.eq_ignore_ascii_case(want_dir) {
+                        let cl = u32::from_le_bytes(s[20..24].try_into().unwrap());
+                        let dlen = u64::from_le_bytes(s[24..32].try_into().unwrap());
+                        let no_fat = (s[1] & 0x02) != 0;
+                        target_dir_info = Some((cl, dlen, no_fat, i));
+                    }
+                }
+                i += set_len;
+                continue;
+            }
+        }
+        i += 32;
+    }
+
+    let bm_cl = bm_first_cl.ok_or_else(|| {
+        BeagleError::FilesystemError("exFAT Allocation Bitmap entry not found".into())
+    })?;
+    let bm_cls = read_chain_clusters(&mut io, bm_cl, false, Some(bm_len))?;
+    let mut bm_bytes = read_clusters_bytes(&mut io, &bm_cls)?;
+    bm_bytes.truncate(bm_len as usize);
+
+    let (dir_cls, mut dir_raw, dir_is_root, dir_root_off) = if want_dir.is_empty() {
+        (root_cls.clone(), root_raw.clone(), true, 0usize)
+    } else {
+        let (dcl, dlen, dnf, roff) = target_dir_info.ok_or_else(|| {
+            BeagleError::FilesystemError(format!(
+                "directory '/{want_dir}' not found on exFAT volume"
+            ))
+        })?;
+        let cls = read_chain_clusters(&mut io, dcl, dnf, Some(dlen))?;
+        let raw = read_clusters_bytes(&mut io, &cls)?;
+        (cls, raw, false, roff)
+    };
+
+    // 2. Ensure no duplicate file with the same name exists in target dir & find end-of-directory offset
+    let mut end_off = 0usize;
+    let mut pos = 0usize;
+    while pos + 32 <= dir_raw.len() {
+        let etype = dir_raw[pos];
+        if etype == 0x00 {
+            end_off = pos;
+            break;
+        }
+        if etype == ENTRY_TYPE_FILE {
+            let sc = dir_raw[pos + 1] as usize;
+            let set_len = (1 + sc) * 32;
+            if sc >= 2 && pos + set_len <= dir_raw.len() {
+                let s = &dir_raw[pos + 32..pos + 64];
+                if s[0] == ENTRY_TYPE_STREAM_EXT {
+                    let nlen = s[3] as usize;
+                    let mut utf16 = Vec::with_capacity(nlen);
+                    for s_idx in 1..sc {
+                        let ne = &dir_raw[pos + (1 + s_idx) * 32..pos + (2 + s_idx) * 32];
+                        if ne[0] != ENTRY_TYPE_FILE_NAME {
+                            break;
+                        }
+                        for j in 0..15 {
+                            if utf16.len() >= nlen {
+                                break;
+                            }
+                            utf16.push(u16::from_le_bytes([ne[2 + j * 2], ne[3 + j * 2]]));
+                        }
+                    }
+                    if String::from_utf16_lossy(&utf16).eq_ignore_ascii_case(filename) {
+                        return Err(BeagleError::FilesystemError(format!(
+                            "file '{filename}' already exists in '/{want_dir}' on exFAT volume"
+                        )));
+                    }
+                }
+                pos += set_len;
+                end_off = pos;
+                continue;
+            }
+        }
+        pos += 32;
+        end_off = pos;
+    }
+
+    // 3. Helper to allocate N free clusters from the Allocation Bitmap
+    let alloc_free_clusters = |bm: &mut [u8], count: usize| -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(count);
+        for c in 0..geom.cluster_count as usize {
+            if out.len() == count {
+                break;
+            }
+            let bi = c / 8;
+            let bit = c % 8;
+            if bi < bm.len() && (bm[bi] & (1u8 << bit)) == 0 {
+                bm[bi] |= 1u8 << bit;
+                out.push(c as u32 + 2);
+            }
+        }
+        if out.len() < count {
+            return Err(BeagleError::FilesystemError(format!(
+                "insufficient free space on exFAT volume (need {count} clusters, found {})",
+                out.len()
+            )));
+        }
+        Ok(out)
+    };
+
+    let (upcase, _, _) = build_upcase_table();
+    let needed_file_clusters = if file_size == 0 {
+        0usize
+    } else {
+        file_size.div_ceil(cluster_size as u64) as usize
+    };
+    let file_clusters = alloc_free_clusters(&mut bm_bytes, needed_file_clusters)?;
+    let first_file_cluster = file_clusters.first().copied().unwrap_or(0);
+
+    // 4. Stream file payload directly into allocated clusters & write FAT chain
+    let mut written: u64 = 0;
+    let mut cl_buf = vec![0u8; cluster_size as usize];
+    for (idx, &cl) in file_clusters.iter().enumerate() {
+        let expect = ((file_size - written) as usize).min(cluster_size as usize);
+        let mut filled = 0usize;
+        while filled < expect {
+            let n = reader.read(&mut cl_buf[filled..expect])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled < cluster_size as usize {
+            cl_buf[filled..].fill(0);
+        }
+        if filled > 0 {
+            on_chunk(&cl_buf[..filled])?;
+        }
+        io.seek(SeekFrom::Start(geom.cluster_byte_offset(cl)))?;
+        io.write_all(&cl_buf)?;
+        written += filled as u64;
+
+        let fat_val = if idx + 1 < file_clusters.len() {
+            file_clusters[idx + 1]
+        } else {
+            EXFAT_EOC
+        };
+        write_fat_entry(&mut io, cl, fat_val)?;
+    }
+
+    // 5. Encode new File Directory Entry Set and insert into target directory (growing dir if needed)
+    let entry_set = encode_entry_set(filename, ATTR_ARCHIVE, first_file_cluster, written, &upcase)?;
+    let mut final_dir_cls = dir_cls;
+    if end_off + entry_set.len() + 32 > dir_raw.len() {
+        let extra = alloc_free_clusters(&mut bm_bytes, 1)?[0];
+        if let Some(&prev_last) = final_dir_cls.last() {
+            write_fat_entry(&mut io, prev_last, extra)?;
+        }
+        write_fat_entry(&mut io, extra, EXFAT_EOC)?;
+        final_dir_cls.push(extra);
+        dir_raw.resize(final_dir_cls.len() * cluster_size as usize, 0);
+
+        if !dir_is_root {
+            // Update the parent directory's Stream Extension DataLength + ValidDataLength + SetChecksum
+            let mut updated_root = root_raw;
+            let sc = updated_root[dir_root_off + 1] as usize;
+            let set_len = (1 + sc) * 32;
+            let new_len = (final_dir_cls.len() as u64) * (cluster_size as u64);
+            let s = &mut updated_root[dir_root_off + 32..dir_root_off + 64];
+            s[1] = 0x01; // FAT chain valid
+            s[8..16].copy_from_slice(&new_len.to_le_bytes());
+            s[24..32].copy_from_slice(&new_len.to_le_bytes());
+            let csum = exfat_entry_set_checksum(&updated_root[dir_root_off..dir_root_off + set_len]);
+            updated_root[dir_root_off + 2..dir_root_off + 4].copy_from_slice(&csum.to_le_bytes());
+
+            for (c_idx, &rcl) in root_cls.iter().enumerate() {
+                let start = c_idx * cluster_size as usize;
+                io.seek(SeekFrom::Start(geom.cluster_byte_offset(rcl)))?;
+                io.write_all(&updated_root[start..start + cluster_size as usize])?;
+            }
+        }
+    }
+
+    dir_raw[end_off..end_off + entry_set.len()].copy_from_slice(&entry_set);
+    for (c_idx, &dcl) in final_dir_cls.iter().enumerate() {
+        let start = c_idx * cluster_size as usize;
+        io.seek(SeekFrom::Start(geom.cluster_byte_offset(dcl)))?;
+        io.write_all(&dir_raw[start..start + cluster_size as usize])?;
+    }
+
+    // 6. Write updated Allocation Bitmap back to disk
+    let mut bm_padded = bm_bytes;
+    bm_padded.resize(bm_cls.len() * cluster_size as usize, 0);
+    for (c_idx, &bcl) in bm_cls.iter().enumerate() {
+        let start = c_idx * cluster_size as usize;
+        io.seek(SeekFrom::Start(geom.cluster_byte_offset(bcl)))?;
+        io.write_all(&bm_padded[start..start + cluster_size as usize])?;
+    }
+
+    io.flush_cache()?;
+    Ok(written)
 }

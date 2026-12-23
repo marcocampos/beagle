@@ -1,5 +1,6 @@
 use crate::image::archive::IsoArchive;
 use crate::image::stream::open_image_stream;
+use crate::windows::{WimEditionInfo, inspect_wim_editions};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -92,6 +93,8 @@ pub struct ImageInfo {
     pub has_udf: bool,
     pub has_large_wim: bool,
     pub install_wim_size: Option<u64>,
+    #[serde(default)]
+    pub windows_editions: Vec<WimEditionInfo>,
     pub recommended_mode: RecommendedFlashMode,
 }
 
@@ -167,6 +170,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
     let mut is_windows_xp = false;
     let mut volume_label = iso_label;
     let mut install_wim_size: Option<u64> = None;
+    let mut windows_editions: Vec<WimEditionInfo> = Vec::new();
 
     if compression == CompressionFormat::None
         && (has_iso9660 || has_udf)
@@ -180,7 +184,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
         }
         if let Ok(entries) = archive.list_entries() {
             let mut has_boot_wim = false;
-            let mut has_install_image = false;
+            let mut install_image_path: Option<String> = None;
             let mut has_efi_boot = false;
             let mut has_xp_txtsetup = false;
             let mut has_xp_setupldr = false;
@@ -190,7 +194,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
                 if lower == "sources/boot.wim" {
                     has_boot_wim = true;
                 } else if lower == "sources/install.wim" || lower == "sources/install.esd" {
-                    has_install_image = true;
+                    install_image_path = Some(entry.path.clone());
                     install_wim_size = Some(entry.size);
                 } else if lower == "efi/boot/bootx64.efi"
                     || lower == "efi/boot/bootaa64.efi"
@@ -204,8 +208,14 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
                 }
             }
 
-            if has_boot_wim && (has_install_image || has_efi_boot) {
+            if has_boot_wim && (install_image_path.is_some() || has_efi_boot) {
                 is_windows_iso = true;
+                if let Some(ref wim_path) = install_image_path
+                    && let Ok(mut reader) = archive.open_entry_reader(wim_path)
+                    && let Ok(editions) = inspect_wim_editions(&mut reader)
+                {
+                    windows_editions = editions;
+                }
             } else if has_xp_txtsetup && has_xp_setupldr {
                 is_windows_xp = true;
             }
@@ -250,6 +260,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
         has_udf,
         has_large_wim,
         install_wim_size,
+        windows_editions,
         recommended_mode,
     })
 }

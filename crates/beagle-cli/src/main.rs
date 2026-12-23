@@ -3,9 +3,9 @@ use beagle_core::{
     BeagleError, BiosBootTarget, CancelToken, DeviceBackend, DeviceEvent, DeviceFilter,
     DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskChecker, DistroId, DownloadOptions,
     DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashStage, FnProgress, FreeDosOptions,
-    IsoArch, IsoDownloader, IsoFilesystem, MockDevice, PartitionScheme, ProgressEvent,
-    TargetSystem, WindowsUnattendOptions, create_freedos_usb, default_backend,
-    default_downloads_dir, inspect_image,
+    IsoArch, IsoDownloader, IsoFilesystem, MockDevice, MultiBootInitOptions, PartitionScheme,
+    ProgressEvent, TargetSystem, WindowsUnattendOptions, add_multiboot_iso, create_freedos_usb,
+    default_backend, default_downloads_dir, init_multiboot_usb, inspect_image, list_multiboot_usb,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -106,6 +106,12 @@ enum Commands {
         /// Windows 11 preset: enable --win-bypass-hw, --win-bypass-msa, --win-disable-privacy, and --win-disable-bitlocker
         #[arg(long)]
         win_defaults: bool,
+        /// Windows 10/11: pre-select a specific 1-based edition index from install.wim/esd in autounattend.xml
+        #[arg(long)]
+        win_edition_index: Option<u32>,
+        /// Windows 10/11: inject driver folder(s) or files into $WinPEDriver$ on the USB drive (repeatable)
+        #[arg(long = "win-driver")]
+        win_driver_dirs: Vec<PathBuf>,
         /// Live Linux: append an ext4 persistence partition of SIZE_MIB MiB after hybrid ISO flashing (0 = all remaining free space)
         #[arg(long)]
         persist_mib: Option<u64>,
@@ -217,6 +223,59 @@ enum Commands {
         /// Overwrite existing destination file if present
         #[arg(short = 'f', long)]
         force: bool,
+    },
+    /// Create and manage a Ventoy-style Multi-Boot UEFI USB drive (exFAT + pure-Rust UEFI ISO menu)
+    Multiboot {
+        #[command(subcommand)]
+        action: MultibootAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MultibootAction {
+    /// Format a USB drive as a Beagle Multi-Boot UEFI drive (DESTRUCTIVE) and optionally copy initial ISOs
+    Init {
+        /// Target whole block device (e.g., /dev/disk4 on macOS, /dev/sdb on Linux)
+        target: String,
+        /// exFAT volume label (up to 11 ASCII chars)
+        #[arg(long, default_value = "BEAGLE_MB")]
+        label: String,
+        /// Initial `.iso` file(s) to copy into `/isos/` (repeatable)
+        #[arg(long = "iso")]
+        isos: Vec<PathBuf>,
+        /// Skip read-back SHA-256 verification
+        #[arg(long)]
+        no_verify: bool,
+        /// Eject the device after initialization completes
+        #[arg(long)]
+        eject: bool,
+        /// Skip interactive destructive-write confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Allow targeting non-removable/virtual devices (DANGEROUS; still blocks OS root mounts)
+        #[arg(long)]
+        allow_unsafe: bool,
+        /// Create a file-backed virtual USB image of SIZE_MIB MiB (for VM/QEMU testing; no root needed)
+        #[arg(long)]
+        virtual_size: Option<u64>,
+    },
+    /// List ISOs and free space on an existing Beagle Multi-Boot USB drive (or virtual `.img`)
+    List {
+        /// Target block device or virtual Multi-Boot `.img` file
+        target: String,
+    },
+    /// Append an additional `.iso` file into `/isos/` on an existing Beagle Multi-Boot USB drive without erasing it
+    Add {
+        /// Target block device or existing virtual Multi-Boot `.img` file
+        target: String,
+        /// Path to the `.iso` file to add
+        iso: PathBuf,
+        /// Skip read-back SHA-256 verification
+        #[arg(long)]
+        no_verify: bool,
+        /// Allow targeting non-removable/virtual devices (DANGEROUS; still blocks OS root mounts)
+        #[arg(long)]
+        allow_unsafe: bool,
     },
 }
 
@@ -403,6 +462,19 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                     }
                 );
             }
+            if !info.windows_editions.is_empty() {
+                println!("Windows Editions ({}):", info.windows_editions.len());
+                for ed in &info.windows_editions {
+                    let arch = ed.architecture.as_deref().unwrap_or("?");
+                    let build = ed.build.as_deref().unwrap_or("");
+                    let extra = if build.is_empty() {
+                        arch.to_string()
+                    } else {
+                        format!("{arch}, build {build}")
+                    };
+                    println!("  [{}] {} ({extra})", ed.index, ed.name);
+                }
+            }
             println!("Recommended Mode: {:?}", info.recommended_mode);
             if files && (info.has_iso9660 || info.has_udf) {
                 let archive = beagle_core::image::IsoArchive::open(&image)?;
@@ -451,6 +523,8 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             win_disable_privacy,
             win_disable_bitlocker,
             win_defaults,
+            win_edition_index,
+            win_driver_dirs,
             persist_mib,
             persist_label,
         } => {
@@ -500,6 +574,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 local_account: win_local_user,
                 disable_privacy_questions: win_disable_privacy || win_defaults,
                 disable_bitlocker: win_disable_bitlocker || win_defaults,
+                image_index: win_edition_index,
             };
             windows_unattend.validate()?;
 
@@ -514,6 +589,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 iso_filesystem: fs.into(),
                 uefi_esp_efi_override: uefi_esp_efi,
                 windows_unattend,
+                win_driver_dirs,
                 persist_mib,
                 persist_label,
                 ..FlashOptions::default()
@@ -1176,6 +1252,287 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             }
             Ok(())
         }
+
+        Commands::Multiboot { action } => match action {
+            MultibootAction::Init {
+                target,
+                label,
+                isos,
+                no_verify,
+                eject,
+                yes,
+                allow_unsafe,
+                virtual_size,
+            } => {
+                let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
+                    if let Some(size_mib) = virtual_size {
+                        let bytes = size_mib.saturating_mul(1024 * 1024);
+                        let mock = MockDevice::create("virtual0", &target, bytes)?;
+                        (Box::new(MockBackend::new(vec![mock])), "virtual0".into())
+                    } else {
+                        (default_backend(), target.clone())
+                    };
+
+                let device = backend.resolve_device(&resolved_target)?;
+                let safety = DeviceSafetyPolicy {
+                    allow_unsafe_target: allow_unsafe,
+                };
+                safety.validate_target(&device)?;
+
+                if !yes && !cli.json && virtual_size.is_none() {
+                    println!("WARNING: ALL DATA ON THE TARGET DEVICE WILL BE PERMANENTLY ERASED!");
+                    println!(
+                        "  Target device: {} ({}, {}, {})",
+                        device.device_path.display(),
+                        device.name,
+                        format_bytes(device.size_bytes),
+                        device.bus_type
+                    );
+                    println!("  Action:        Initialize Beagle Multi-Boot UEFI USB ('{label}')");
+                    print!("Type 'yes' to continue: ");
+                    io::stdout().flush()?;
+                    let mut input = String::new();
+                    io::stdin().read_line(&mut input)?;
+                    if input.trim() != "yes" {
+                        println!("Aborted.");
+                        return Ok(());
+                    }
+                }
+
+                let opts = MultiBootInitOptions {
+                    volume_label: label,
+                    initial_isos: isos,
+                    verify: !no_verify,
+                    eject,
+                    safety,
+                };
+                let cancel = CancelToken::new();
+                let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
+                let reporter = FnProgress(|event: ProgressEvent| {
+                    if cli.json {
+                        if let Ok(line) = serde_json::to_string(&event) {
+                            println!("{line}");
+                        }
+                        return;
+                    }
+                    let mut guard = bar_slot.lock().unwrap();
+                    match event {
+                        ProgressEvent::StageChanged { stage, message } => {
+                            if let Some(pb) = guard.take() {
+                                pb.finish_and_clear();
+                            }
+                            if stage == FlashStage::Completed {
+                                println!("✓ {message}");
+                            } else {
+                                println!("→ {message}");
+                            }
+                        }
+                        ProgressEvent::BytesProgress {
+                            stage,
+                            bytes_done,
+                            bytes_total,
+                            ..
+                        } => {
+                            let pb = guard.get_or_insert_with(|| {
+                                let pb = match bytes_total {
+                                    Some(total) => ProgressBar::new(total),
+                                    None => ProgressBar::new_spinner(),
+                                };
+                                pb.set_style(
+                                    ProgressStyle::with_template(
+                                        "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+                                    )
+                                    .unwrap()
+                                    .progress_chars("=> "),
+                                );
+                                pb
+                            });
+                            pb.set_prefix(match stage {
+                                FlashStage::Writing => "Copying",
+                                FlashStage::Verifying => "Verifying",
+                                _ => "Working",
+                            });
+                            if let Some(total) = bytes_total {
+                                pb.set_length(total);
+                            }
+                            pb.set_position(bytes_done);
+                        }
+                        ProgressEvent::Warning { message } => {
+                            if let Some(pb) = guard.as_ref() {
+                                pb.println(format!("⚠ {message}"));
+                            } else {
+                                eprintln!("⚠ {message}");
+                            }
+                        }
+                        ProgressEvent::FileProgress { .. } => {}
+                    }
+                });
+
+                let report =
+                    init_multiboot_usb(backend.as_ref(), &resolved_target, &opts, &reporter, &cancel)?;
+                if let Some(pb) = bar_slot.lock().unwrap().take() {
+                    pb.finish_and_clear();
+                }
+
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "Done in {:.2}s — initialized Multi-Boot USB '{}' ({} ISO(s), {}){}",
+                        report.elapsed_ms as f64 / 1000.0,
+                        report.volume_label,
+                        report.isos_written.len(),
+                        format_bytes(report.bytes_written),
+                        if report.verified { " [verified]" } else { "" }
+                    );
+                }
+                Ok(())
+            }
+
+            MultibootAction::List { target } => {
+                let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
+                    if PathBuf::from(&target).is_file() {
+                        let mock = MockDevice::open_existing("virtual0", &target)?;
+                        (Box::new(MockBackend::new(vec![mock])), "virtual0".into())
+                    } else {
+                        (default_backend(), target.clone())
+                    };
+                let status = list_multiboot_usb(backend.as_ref(), &resolved_target)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                } else {
+                    println!(
+                        "Multi-Boot USB: {} (label: {})",
+                        status.device.device_path.display(),
+                        status.volume_label.as_deref().unwrap_or("?")
+                    );
+                    println!(
+                        "Capacity:       {} total, {} free",
+                        format_bytes(status.total_bytes),
+                        format_bytes(status.free_bytes)
+                    );
+                    if status.isos.is_empty() {
+                        println!("ISOs:           (none — copy .iso files into /isos/ or run `beagle multiboot add`)");
+                    } else {
+                        println!("ISOs ({}):", status.isos.len());
+                        for (i, iso) in status.isos.iter().enumerate() {
+                            println!(
+                                "  [{}] {:<40} {}",
+                                i + 1,
+                                iso.path,
+                                format_bytes(iso.size_bytes)
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            MultibootAction::Add {
+                target,
+                iso,
+                no_verify,
+                allow_unsafe,
+            } => {
+                let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
+                    if PathBuf::from(&target).is_file() {
+                        let mock = MockDevice::open_existing("virtual0", &target)?;
+                        (Box::new(MockBackend::new(vec![mock])), "virtual0".into())
+                    } else {
+                        (default_backend(), target.clone())
+                    };
+                let safety = DeviceSafetyPolicy {
+                    allow_unsafe_target: allow_unsafe,
+                };
+                let cancel = CancelToken::new();
+                let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
+                let reporter = FnProgress(|event: ProgressEvent| {
+                    if cli.json {
+                        if let Ok(line) = serde_json::to_string(&event) {
+                            println!("{line}");
+                        }
+                        return;
+                    }
+                    let mut guard = bar_slot.lock().unwrap();
+                    match event {
+                        ProgressEvent::StageChanged { stage, message } => {
+                            if let Some(pb) = guard.take() {
+                                pb.finish_and_clear();
+                            }
+                            if stage == FlashStage::Completed {
+                                println!("✓ {message}");
+                            } else {
+                                println!("→ {message}");
+                            }
+                        }
+                        ProgressEvent::BytesProgress {
+                            stage,
+                            bytes_done,
+                            bytes_total,
+                            ..
+                        } => {
+                            let pb = guard.get_or_insert_with(|| {
+                                let pb = match bytes_total {
+                                    Some(total) => ProgressBar::new(total),
+                                    None => ProgressBar::new_spinner(),
+                                };
+                                pb.set_style(
+                                    ProgressStyle::with_template(
+                                        "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+                                    )
+                                    .unwrap()
+                                    .progress_chars("=> "),
+                                );
+                                pb
+                            });
+                            pb.set_prefix(match stage {
+                                FlashStage::Writing => "Appending",
+                                FlashStage::Verifying => "Verifying",
+                                _ => "Working",
+                            });
+                            if let Some(total) = bytes_total {
+                                pb.set_length(total);
+                            }
+                            pb.set_position(bytes_done);
+                        }
+                        ProgressEvent::Warning { message } => {
+                            if let Some(pb) = guard.as_ref() {
+                                pb.println(format!("⚠ {message}"));
+                            } else {
+                                eprintln!("⚠ {message}");
+                            }
+                        }
+                        ProgressEvent::FileProgress { .. } => {}
+                    }
+                });
+
+                let report = add_multiboot_iso(
+                    backend.as_ref(),
+                    &resolved_target,
+                    &iso,
+                    &safety,
+                    !no_verify,
+                    &reporter,
+                    &cancel,
+                )?;
+                if let Some(pb) = bar_slot.lock().unwrap().take() {
+                    pb.finish_and_clear();
+                }
+
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "Done in {:.2}s — appended {} ({}){}",
+                        report.elapsed_ms as f64 / 1000.0,
+                        iso.display(),
+                        format_bytes(report.bytes_written),
+                        if report.verified { " [verified]" } else { "" }
+                    );
+                }
+                Ok(())
+            }
+        },
     }
 }
 

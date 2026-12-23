@@ -479,11 +479,13 @@ pub fn create_fat_file<'a, T: Read + Write + Seek>(
 }
 
 /// Formats the small trailing EFI System Partition as FAT12 (2 MiB) and writes
-/// `\EFI\BOOT\BOOTX64.EFI` (our pure-Rust UEFI exFAT chainloader).
+/// `\EFI\BOOT\BOOTX64.EFI` and optionally `\EFI\BOOT\BOOTAA64.EFI`.
 pub fn format_and_populate_uefi_esp(
     handle: &mut dyn DeviceHandle,
     esp_layout: &PartitionLayout,
     bootx64_efi: &[u8],
+    bootaa64_efi: Option<&[u8]>,
+    volume_label: &str,
 ) -> Result<()> {
     let mut io = AlignedPartitionIo::new(handle, esp_layout);
     let cluster_size = 1024u32.max(esp_layout.sector_size);
@@ -491,7 +493,7 @@ pub fn format_and_populate_uefi_esp(
         .fat_type(FatType::Fat12)
         .bytes_per_sector(esp_layout.sector_size as u16)
         .bytes_per_cluster(cluster_size)
-        .volume_label(sanitize_fat_label("UEFI_EXFAT"));
+        .volume_label(sanitize_fat_label(volume_label));
 
     fatfs::format_volume(&mut io, opts)
         .map_err(|e| BeagleError::FilesystemError(format!("UEFI ESP FAT12 format failed: {e}")))?;
@@ -503,6 +505,11 @@ pub fn format_and_populate_uefi_esp(
     {
         let mut out = create_fat_file(&fs, "EFI/BOOT/BOOTX64.EFI")?;
         out.write_all(bootx64_efi)?;
+        out.flush()?;
+    }
+    if let Some(aa64) = bootaa64_efi {
+        let mut out = create_fat_file(&fs, "EFI/BOOT/BOOTAA64.EFI")?;
+        out.write_all(aa64)?;
         out.flush()?;
     }
     fs.unmount()

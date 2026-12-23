@@ -174,7 +174,7 @@ def build_minimal_iso9660(out_path: Path) -> None:
 
 
 def test_bios_freedos(beagle: Path, tmp: Path, timeout_s: float) -> None:
-    print("[1/2] Legacy BIOS FreeDOS USB boot test...")
+    print("[1/3] Legacy BIOS FreeDOS USB boot test...")
     marker = tmp / "BIOSUPD.TXT"
     marker.write_text("BEAGLE BIOS MARKER\n", encoding="utf-8")
     disk = tmp / "freedos.img"
@@ -251,7 +251,7 @@ def test_bios_freedos(beagle: Path, tmp: Path, timeout_s: float) -> None:
 
 
 def test_uefi_exfat(beagle: Path, tmp: Path, timeout_s: float) -> None:
-    print("[2/2] UEFI exFAT + pure-Rust UEFI:EXFAT chainloader boot test...")
+    print("[2/3] UEFI exFAT + pure-Rust UEFI:EXFAT chainloader boot test...")
     ovmf_code = find_ovmf_code()
     iso_path = tmp / "synthetic.iso"
     build_minimal_iso9660(iso_path)
@@ -327,6 +327,177 @@ def test_uefi_exfat(beagle: Path, tmp: Path, timeout_s: float) -> None:
                 proc.wait(timeout=5)
 
 
+def build_minimal_eltorito_iso(out_path: Path) -> None:
+    """Build a minimal ISO9660 with an El Torito 0xEF EFI System Partition (valid FAT12 image)."""
+    SEC = 2048
+    # Build a minimal valid 64 KiB FAT12 image (128 * 512-byte sectors)
+    esp_sectors = 128
+    esp = bytearray(esp_sectors * 512)
+    esp[0:3] = b"\xEB\x3C\x90"
+    esp[3:11] = b"MSDOS5.0"
+    struct.pack_into("<H", esp, 11, 512)  # BytesPerSec
+    esp[13] = 1  # SecPerClus
+    struct.pack_into("<H", esp, 14, 1)  # RsvdSecCnt
+    esp[16] = 2  # NumFATs
+    struct.pack_into("<H", esp, 17, 16)  # RootEntCnt (1 sector)
+    struct.pack_into("<H", esp, 19, esp_sectors)  # TotSec16
+    esp[21] = 0xF8  # Media
+    struct.pack_into("<H", esp, 22, 1)  # FATSz16
+    struct.pack_into("<H", esp, 24, 32)  # SecPerTrk
+    struct.pack_into("<H", esp, 26, 64)  # NumHeads
+    esp[38] = 0x29
+    esp[43:54] = b"ELTORITO_EF"
+    esp[54:62] = b"FAT12   "
+    esp[510] = 0x55
+    esp[511] = 0xAA
+    # FAT1 & FAT2 initial media descriptor
+    for fat_sec in (1, 2):
+        esp[fat_sec * 512 : fat_sec * 512 + 3] = b"\xF8\xFF\xFF"
+
+    # ISO layout:
+    # LBA 16: PVD, LBA 17: El Torito Boot Record, LBA 18: Terminator,
+    # LBA 19: Boot Catalog, LBA 20..51: 64 KiB FAT12 EFI image
+    total_secs = 20 + (len(esp) // SEC)
+    img = bytearray(total_secs * SEC)
+
+    # PVD at LBA 16
+    img[16 * SEC] = 1
+    img[16 * SEC + 1 : 16 * SEC + 6] = b"CD001"
+    img[16 * SEC + 6] = 1
+    img[16 * SEC + 40 : 16 * SEC + 52] = b"BEAGLE_MB_CI"
+    struct.pack_into("<I", img, 16 * SEC + 80, total_secs)
+    struct.pack_into(">I", img, 16 * SEC + 84, total_secs)
+    struct.pack_into("<H", img, 16 * SEC + 128, SEC)
+    struct.pack_into(">H", img, 16 * SEC + 130, SEC)
+
+    # El Torito Boot Record Volume Descriptor at LBA 17
+    br = 17 * SEC
+    img[br] = 0
+    img[br + 1 : br + 6] = b"CD001"
+    img[br + 6] = 1
+    img[br + 7 : br + 30] = b"EL TORITO SPECIFICATION"
+    struct.pack_into("<I", img, br + 0x47, 19)  # Boot Catalog at LBA 19
+
+    # Terminator at LBA 18
+    img[18 * SEC] = 255
+    img[18 * SEC + 1 : 18 * SEC + 6] = b"CD001"
+    img[18 * SEC + 6] = 1
+
+    # Boot Catalog at LBA 19: Validation Entry (Platform ID 0xEF) + Initial/Default Bootable Entry
+    cat = 19 * SEC
+    img[cat + 0] = 0x01  # Header ID
+    img[cat + 1] = 0xEF  # Platform ID = EFI
+    img[cat + 30] = 0x55
+    img[cat + 31] = 0xAA
+    # Checksum so 16-bit sum of validation entry == 0
+    words = struct.unpack_from("<16H", img, cat)
+    csum = (-sum(words)) & 0xFFFF
+    struct.pack_into("<H", img, cat + 28, csum)
+
+    # Initial/Default Entry at cat + 32
+    ent = cat + 32
+    img[ent + 0] = 0x88  # Bootable
+    struct.pack_into("<H", img, ent + 6, esp_sectors)  # 512-byte sector count
+    struct.pack_into("<I", img, ent + 8, 20)  # Load RBA = LBA 20
+
+    # Embed FAT12 EFI image at LBA 20
+    img[20 * SEC : 20 * SEC + len(esp)] = esp
+    out_path.write_bytes(bytes(img))
+
+
+def test_uefi_multiboot(beagle: Path, tmp: Path, timeout_s: float) -> None:
+    print("[3/3] UEFI Multi-Boot Menu + Virtual El Torito ISO boot test...")
+    ovmf_code = find_ovmf_code()
+    iso1 = tmp / "alpha-live.iso"
+    iso2 = tmp / "beta-rescue.iso"
+    build_minimal_eltorito_iso(iso1)
+    build_minimal_eltorito_iso(iso2)
+    disk = tmp / "multiboot.img"
+
+    subprocess.run(
+        [
+            str(beagle),
+            "multiboot",
+            "init",
+            "--yes",
+            "--virtual-size",
+            "64",
+            "--iso",
+            str(iso1),
+            str(disk),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [str(beagle), "multiboot", "add", str(disk), str(iso2)],
+        check=True,
+    )
+    list_out = subprocess.run(
+        [str(beagle), "multiboot", "list", str(disk)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "alpha-live.iso" in list_out and "beta-rescue.iso" in list_out, list_out
+
+    serial_log = tmp / "multiboot_serial.log"
+    qemu_cmd = [
+        "qemu-system-x86_64",
+        "-m",
+        "512",
+        "-display",
+        "none",
+        "-no-reboot",
+        "-drive",
+        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-device",
+        "qemu-xhci,id=xhci",
+        "-drive",
+        f"if=none,id=usbstick,format=raw,file={disk}",
+        "-device",
+        "usb-storage,bus=xhci.0,drive=usbstick,bootindex=1",
+        "-serial",
+        f"file:{serial_log}",
+    ]
+    proc = subprocess.Popen(
+        qemu_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        expected_markers = [
+            "Beagle Multi-Boot UEFI Menu (exFAT)",
+            "alpha-live.iso",
+            "beta-rescue.iso",
+            "[beagle-mb] Mounted virtual ISO ESP; chainloading \\EFI\\BOOT\\BOOTX64.EFI",
+        ]
+        deadline = time.monotonic() + timeout_s
+        log_text = ""
+        while time.monotonic() < deadline:
+            if serial_log.is_file():
+                log_text = serial_log.read_text(encoding="utf-8", errors="replace")
+                if all(m in log_text for m in expected_markers):
+                    break
+            time.sleep(0.3)
+
+        missing = [m for m in expected_markers if m not in log_text]
+        if missing:
+            raise AssertionError(
+                f"Missing Multi-Boot UEFI markers: {missing}\nSerial output:\n{log_text}"
+            )
+        print("  PASS: OVMF booted Beagle Multi-Boot Menu, listed both ISOs, mounted virtual El Torito ESP, and chainloaded BOOTX64.EFI")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run headless QEMU BIOS + UEFI boot tests for Beagle.")
     parser.add_argument(
@@ -335,7 +506,7 @@ def main() -> int:
         default=Path(__file__).resolve().parents[1] / "target" / "release" / "beagle",
         help="Path to the compiled beagle CLI binary",
     )
-    parser.add_argument("--timeout", type=float, default=25.0, help="Per-test timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=30.0, help="Per-test timeout in seconds")
     args = parser.parse_args()
 
     if not args.beagle.is_file():
@@ -349,8 +520,9 @@ def main() -> int:
         tmp = Path(td)
         test_bios_freedos(args.beagle, tmp, args.timeout)
         test_uefi_exfat(args.beagle, tmp, args.timeout)
+        test_uefi_multiboot(args.beagle, tmp, args.timeout)
 
-    print("All QEMU BIOS & UEFI boot regression tests PASSED!")
+    print("All QEMU BIOS, UEFI exFAT, and UEFI Multi-Boot regression tests PASSED!")
     return 0
 
 

@@ -65,6 +65,9 @@ Generate shell completion scripts for \fIbash\fR, \fIzsh\fR, \fIfish\fR, \fIelvi
 .TP
 .B download [\fIDISTRO\fR] [\-\-list] [\-\-variant \fIVAR\fR] [\-\-version \fIVER\fR] [\-\-arch \fIARCH\fR] [\-\-lang \fILANG\fR] [\-\-url \fIURL\fR] [\-\-resolve\-only]
 Resolve and download official OS ISOs (\fIubuntu\fR, \fIdebian\fR, \fIfedora\fR, \fIalpine\fR, \fIarch\fR, \fIfreedos\fR, \fIwindows11\fR, \fIwindows10\fR) with HTTP Range resume and automatic upstream SHA-256 verification.
+.TP
+.B multiboot \fIinit|list|add\fR \fITARGET\fR [OPTIONS]
+Initialize a Ventoy-style Multi-Boot UEFI USB drive (exFAT + dual-arch UEFI ISO boot menu), list installed ISOs and free space, or append new \fI.iso\fR files in-place into \fI/isos/\fR.
 .SH EXAMPLES
 .nf
 # List removable USB drives
