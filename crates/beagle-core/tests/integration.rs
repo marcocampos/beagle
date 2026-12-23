@@ -1,0 +1,860 @@
+use beagle_core::device::MockBackend;
+use beagle_core::image::IsoArchive;
+use beagle_core::partition::fat32::AlignedPartitionIo;
+use beagle_core::partition::{PartitionLayout, PartitionScheme};
+use beagle_core::windows::{
+    FLAG_HEADER_SPANNED, RESHDR_DISK_SIZE, RESHDR_FLAG_METADATA, ResHdrShort, WIM_HEADER_SIZE,
+    WimHeader, WimLookupEntry,
+};
+use beagle_core::{
+    BeagleError, CancelToken, CompressionFormat, DeviceBackend, DeviceSafetyPolicy, FlashEngine,
+    FlashMode, FlashOptions, FlashStage, FnProgress, ImageKind, MockDevice, NoopProgress,
+    ProgressEvent, inspect_image,
+};
+use fatfs::{FileSystem, FsOptions};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+use xz2::write::XzEncoder;
+
+// ============================================================================
+// Safety Policy Tests
+// ============================================================================
+
+#[test]
+fn safety_policy_blocks_system_readonly_virtual_and_critical_mounts() {
+    let dir = TempDir::new().unwrap();
+    let mock = MockDevice::create("usb0", dir.path().join("usb0.bin"), 64 * 1024 * 1024).unwrap();
+    let strict = DeviceSafetyPolicy::strict();
+
+    // Valid removable USB passes
+    assert!(strict.validate_target(&mock.info).is_ok());
+
+    // System disk rejected
+    let mut sys = mock.info.clone();
+    sys.is_system = true;
+    assert!(matches!(
+        strict.validate_target(&sys),
+        Err(BeagleError::UnsafeTarget { .. })
+    ));
+
+    // Non-removable rejected
+    let mut internal = mock.info.clone();
+    internal.is_removable = false;
+    assert!(matches!(
+        strict.validate_target(&internal),
+        Err(BeagleError::UnsafeTarget { .. })
+    ));
+
+    // Virtual disk rejected
+    let mut virt = mock.info.clone();
+    virt.is_virtual = true;
+    assert!(matches!(
+        strict.validate_target(&virt),
+        Err(BeagleError::UnsafeTarget { .. })
+    ));
+
+    // Read-only rejected even with allow_unsafe_target
+    let mut ro = mock.info.clone();
+    ro.is_read_only = true;
+    let permissive = DeviceSafetyPolicy {
+        allow_unsafe_target: true,
+    };
+    assert!(matches!(
+        permissive.validate_target(&ro),
+        Err(BeagleError::UnsafeTarget { .. })
+    ));
+
+    // Critical OS mount `/` rejected even with allow_unsafe_target
+    let mut root_mounted = mock.info.clone();
+    root_mounted.mount_points.push(PathBuf::from("/"));
+    assert!(matches!(
+        permissive.validate_target(&root_mounted),
+        Err(BeagleError::UnsafeTarget { .. })
+    ));
+}
+
+// ============================================================================
+// Raw Flashing, Decompression, Verification, and Cancellation Tests
+// ============================================================================
+
+fn build_fake_mbr_image(size: usize) -> Vec<u8> {
+    let mut data = vec![0u8; size];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i * 31 + 17) & 0xFF) as u8;
+    }
+    // Clear MBR partition area and set a valid MBR partition entry + 0x55AA signature
+    data[446..510].fill(0);
+    data[446] = 0x80;
+    data[450] = 0x83; // Linux
+    data[454..458].copy_from_slice(&2048u32.to_le_bytes());
+    data[458..462].copy_from_slice(&4096u32.to_le_bytes());
+    data[510] = 0x55;
+    data[511] = 0xAA;
+    data
+}
+
+#[test]
+fn raw_flash_and_verify_uncompressed_and_non_sector_aligned() {
+    let dir = TempDir::new().unwrap();
+    // Intentionally NOT a multiple of 512 bytes to test sector-aligned padding + exact SHA-256 verify!
+    let img_bytes = build_fake_mbr_image(128 * 1024 + 137);
+    let img_path = dir.path().join("disk.img");
+    fs::write(&img_path, &img_bytes).unwrap();
+
+    let info = inspect_image(&img_path).unwrap();
+    assert_eq!(info.kind, ImageKind::RawDisk);
+    assert_eq!(info.compression, CompressionFormat::None);
+    assert!(info.has_mbr);
+
+    let mock = MockDevice::create("usb0", dir.path().join("usb0.bin"), 4 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+    let engine = FlashEngine::new(&backend);
+
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let stages_clone = stages.clone();
+    let reporter = FnProgress(move |ev| {
+        if let ProgressEvent::StageChanged { stage, .. } = ev {
+            stages_clone.lock().unwrap().push(stage);
+        }
+    });
+
+    let opts = FlashOptions {
+        eject: true,
+        verify: true,
+        ..FlashOptions::default()
+    };
+    let report = engine
+        .flash(&img_path, "usb0", &opts, &reporter, &CancelToken::new())
+        .unwrap();
+
+    assert_eq!(report.effective_mode, FlashMode::Raw);
+    assert_eq!(report.bytes_written, img_bytes.len() as u64);
+    assert!(report.verified);
+    assert!(report.sha256.is_some());
+    assert_eq!(backend.unmounted_ids(), vec!["usb0"]);
+    assert_eq!(backend.ejected_ids(), vec!["usb0"]);
+
+    let written = fs::read(&mock.backing_file).unwrap();
+    assert_eq!(&written[..img_bytes.len()], img_bytes.as_slice());
+
+    let seen = stages.lock().unwrap();
+    assert!(seen.contains(&FlashStage::Writing));
+    assert!(seen.contains(&FlashStage::Verifying));
+    assert!(seen.contains(&FlashStage::Completed));
+}
+
+#[test]
+fn raw_flash_transparent_gzip_xz_and_zstd_decompression() {
+    let dir = TempDir::new().unwrap();
+    let raw = build_fake_mbr_image(256 * 1024);
+
+    // Gzip
+    let gz_path = dir.path().join("os.img.gz");
+    {
+        let mut enc = GzEncoder::new(File::create(&gz_path).unwrap(), Compression::fast());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // XZ
+    let xz_path = dir.path().join("os.img.xz");
+    {
+        let mut enc = XzEncoder::new(File::create(&xz_path).unwrap(), 1);
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Zstd
+    let zst_path = dir.path().join("os.img.zst");
+    {
+        let mut enc = zstd::stream::write::Encoder::new(File::create(&zst_path).unwrap(), 1).unwrap();
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    for (path, expected_comp) in [
+        (&gz_path, CompressionFormat::Gzip),
+        (&xz_path, CompressionFormat::Xz),
+        (&zst_path, CompressionFormat::Zstd),
+    ] {
+        let info = inspect_image(path).unwrap();
+        assert_eq!(info.compression, expected_comp);
+        assert_eq!(info.kind, ImageKind::RawDisk);
+
+        let dev_file = dir.path().join(format!("dev_{expected_comp}.bin"));
+        let mock = MockDevice::create("usb0", &dev_file, 2 * 1024 * 1024).unwrap();
+        let backend = MockBackend::new(vec![mock]);
+        let engine = FlashEngine::new(&backend);
+
+        let report = engine
+            .flash(
+                path,
+                "usb0",
+                &FlashOptions::default(),
+                &NoopProgress,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert!(report.verified);
+        assert_eq!(report.bytes_written, raw.len() as u64);
+
+        let on_disk = fs::read(&dev_file).unwrap();
+        assert_eq!(&on_disk[..raw.len()], raw.as_slice());
+    }
+}
+
+#[test]
+fn raw_flash_rejects_image_larger_than_device_and_handles_cancel() {
+    let dir = TempDir::new().unwrap();
+    let img_path = dir.path().join("big.img");
+    fs::write(&img_path, vec![0xAB; 2 * 1024 * 1024]).unwrap();
+
+    let mock = MockDevice::create("small", dir.path().join("small.bin"), 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock]);
+    let engine = FlashEngine::new(&backend);
+
+    let err = engine
+        .flash(
+            &img_path,
+            "small",
+            &FlashOptions::default(),
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BeagleError::ImageTooLarge { .. }));
+
+    // Cancellation before start returns Cancelled
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let err = engine
+        .flash(
+            &img_path,
+            "small",
+            &FlashOptions::default(),
+            &NoopProgress,
+            &cancel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BeagleError::Cancelled));
+}
+
+// ============================================================================
+// Synthetic WIM + Synthetic UDF 1.02 Windows ISO End-to-End Test
+// ============================================================================
+
+/// Builds a valid single-part WIM file with 1 metadata resource and `num_data_res` data resources.
+fn build_synthetic_wim(num_data_res: usize, res_size: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; WIM_HEADER_SIZE as usize];
+    let mut entries = Vec::new();
+
+    // 1. Metadata resource (boot image metadata)
+    let meta_payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    let meta_offset = buf.len() as u64;
+    buf.extend_from_slice(&meta_payload);
+    let boot_meta = ResHdrShort {
+        size_in_wim: meta_payload.len() as u64,
+        flags: RESHDR_FLAG_METADATA,
+        offset: meta_offset,
+        original_size: meta_payload.len() as u64,
+    };
+    entries.push(WimLookupEntry {
+        hdr: boot_meta,
+        part_number: 1,
+        ref_count: 1,
+        hash: [0x11; 20],
+    });
+
+    // 2. Multiple data resources
+    for idx in 0..num_data_res {
+        let offset = buf.len() as u64;
+        let payload = vec![0x30u8.wrapping_add(idx as u8); res_size];
+        buf.extend_from_slice(&payload);
+        entries.push(WimLookupEntry {
+            hdr: ResHdrShort {
+                size_in_wim: payload.len() as u64,
+                flags: 0,
+                offset,
+                original_size: payload.len() as u64,
+            },
+            part_number: 1,
+            ref_count: 1,
+            hash: [idx as u8; 20],
+        });
+    }
+
+    // 3. Lookup table
+    let table_offset = buf.len() as u64;
+    let table_len = (entries.len() * RESHDR_DISK_SIZE) as u64;
+    let mut raw_entry = [0u8; RESHDR_DISK_SIZE];
+    for e in &entries {
+        e.write_to(&mut raw_entry);
+        buf.extend_from_slice(&raw_entry);
+    }
+
+    // 4. UTF-16LE XML data
+    let xml_str = "<WIM><TOTALBYTES>12345</TOTALBYTES></WIM>";
+    let mut xml_bytes = vec![0xFF, 0xFE]; // UTF-16LE BOM
+    for u in xml_str.encode_utf16() {
+        xml_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let xml_offset = buf.len() as u64;
+    buf.extend_from_slice(&xml_bytes);
+
+    let header = WimHeader {
+        cb_size: WIM_HEADER_SIZE,
+        version: 0x0001_0D00,
+        flags: 0x0000_0002,
+        compression_size: 32768,
+        guid: [0xAA; 16],
+        part_number: 1,
+        total_parts: 1,
+        image_count: 1,
+        offset_table: ResHdrShort {
+            size_in_wim: table_len,
+            flags: 0,
+            offset: table_offset,
+            original_size: table_len,
+        },
+        xml_data: ResHdrShort {
+            size_in_wim: xml_bytes.len() as u64,
+            flags: 0,
+            offset: xml_offset,
+            original_size: xml_bytes.len() as u64,
+        },
+        boot_metadata: boot_meta,
+        boot_index: 1,
+        integrity: ResHdrShort::default(),
+    };
+    buf[..208].copy_from_slice(&header.serialize());
+    buf
+}
+
+/// Minimal UDF 1.02 builder producing a real ECMA-167/UDF image with Windows-like directories/files.
+fn build_synthetic_windows_udf_iso(
+    label: &str,
+    efi_boot_bytes: &[u8],
+    boot_wim_bytes: &[u8],
+    install_wim_bytes: &[u8],
+) -> Vec<u8> {
+    const SEC: usize = 2048;
+    const PART_START: u32 = 260;
+
+    // Partition-relative LBN layout:
+    // LBN 0: File Set Descriptor (tag 256)
+    // LBN 1: Root Dir FE (tag 261) -> data at LBN 2
+    // LBN 2: Root Dir FIDs (`efi`, `sources`)
+    // LBN 3: `efi` Dir FE -> data at LBN 4
+    // LBN 4: `efi` Dir FIDs (`boot`)
+    // LBN 5: `efi/boot` Dir FE -> data at LBN 6
+    // LBN 6: `efi/boot` Dir FIDs (`bootx64.efi`)
+    // LBN 7: `sources` Dir FE -> data at LBN 8
+    // LBN 8: `sources` Dir FIDs (`boot.wim`, `install.wim`)
+    // LBN 9: `bootx64.efi` File FE
+    // LBN 10: `boot.wim` File FE
+    // LBN 11: `install.wim` File FE
+    // LBN 12..: File payloads sequentially
+    let efi_sectors = efi_boot_bytes.len().div_ceil(SEC) as u32;
+    let boot_sectors = boot_wim_bytes.len().div_ceil(SEC) as u32;
+    let inst_sectors = install_wim_bytes.len().div_ceil(SEC) as u32;
+
+    let efi_data_lbn = 12u32;
+    let boot_data_lbn = efi_data_lbn + efi_sectors.max(1);
+    let inst_data_lbn = boot_data_lbn + boot_sectors.max(1);
+    let total_part_sectors = inst_data_lbn + inst_sectors.max(1) + 4;
+    let total_sectors = (PART_START + total_part_sectors) as usize;
+
+    let mut img = vec![0u8; total_sectors * SEC];
+
+    let put_sec = |img: &mut [u8], abs_sec: u32, data: &[u8]| {
+        let start = abs_sec as usize * SEC;
+        img[start..start + data.len()].copy_from_slice(data);
+    };
+
+    // 1. UDF Volume Recognition Sequence at sectors 16..18
+    let mut bea = vec![0u8; SEC];
+    bea[1..6].copy_from_slice(b"BEA01");
+    put_sec(&mut img, 16, &bea);
+
+    let mut nsr = vec![0u8; SEC];
+    nsr[1..6].copy_from_slice(b"NSR02");
+    put_sec(&mut img, 17, &nsr);
+
+    let mut tea = vec![0u8; SEC];
+    tea[1..6].copy_from_slice(b"TEA01");
+    put_sec(&mut img, 18, &tea);
+
+    // 2. Anchor Volume Descriptor Pointer at sector 256 (points to MVDS at sector 32, 16 sectors)
+    let mut avdp = vec![0u8; SEC];
+    avdp[0..2].copy_from_slice(&2u16.to_le_bytes()); // Tag 2
+    avdp[16..20].copy_from_slice(&(16 * SEC as u32).to_le_bytes()); // MVDS length
+    avdp[20..24].copy_from_slice(&32u32.to_le_bytes()); // MVDS location
+    put_sec(&mut img, 256, &avdp);
+
+    // 3. MVDS: Partition Descriptor (tag 5) at sector 32, LVD (tag 6) at sector 33, Terminator (tag 8) at sector 34
+    let mut pd = vec![0u8; SEC];
+    pd[0..2].copy_from_slice(&5u16.to_le_bytes());
+    pd[22..24].copy_from_slice(&0u16.to_le_bytes()); // partition_number = 0
+    pd[188..192].copy_from_slice(&PART_START.to_le_bytes());
+    pd[192..196].copy_from_slice(&total_part_sectors.to_le_bytes());
+    put_sec(&mut img, 32, &pd);
+
+    let mut lvd = vec![0u8; SEC];
+    lvd[0..2].copy_from_slice(&6u16.to_le_bytes());
+    // OSTA dstring volume label at 84..212 (128 bytes)
+    lvd[84] = 8; // 8-bit CS0
+    let lbl_bytes = label.as_bytes();
+    lvd[85..85 + lbl_bytes.len()].copy_from_slice(lbl_bytes);
+    lvd[211] = (1 + lbl_bytes.len()) as u8;
+    lvd[212..216].copy_from_slice(&(SEC as u32).to_le_bytes()); // logical block size = 2048
+    // FSD long_ad at 248..264: len=2048, lbn=0, part=0
+    lvd[248..252].copy_from_slice(&(SEC as u32).to_le_bytes());
+    lvd[252..256].copy_from_slice(&0u32.to_le_bytes());
+    lvd[256..258].copy_from_slice(&0u16.to_le_bytes());
+    put_sec(&mut img, 33, &lvd);
+
+    let mut term = vec![0u8; SEC];
+    term[0..2].copy_from_slice(&8u16.to_le_bytes());
+    put_sec(&mut img, 34, &term);
+
+    // Helper: build UDF File Entry (tag 261) with a single short_ad
+    let build_fe = |file_type: u8, info_len: u64, data_lbn: u32| -> Vec<u8> {
+        let mut fe = vec![0u8; SEC];
+        fe[0..2].copy_from_slice(&261u16.to_le_bytes());
+        fe[27] = file_type; // 4 = dir, 5 = file
+        fe[34..36].copy_from_slice(&0u16.to_le_bytes()); // ad_type = 0 (short_ad)
+        fe[56..64].copy_from_slice(&info_len.to_le_bytes());
+        fe[168..172].copy_from_slice(&0u32.to_le_bytes()); // L_EA = 0
+        fe[172..176].copy_from_slice(&8u32.to_le_bytes()); // L_AD = 8 (1 short_ad)
+        fe[176..180].copy_from_slice(&(info_len as u32).to_le_bytes());
+        fe[180..184].copy_from_slice(&data_lbn.to_le_bytes());
+        fe
+    };
+
+    // Helper: build FIDs block for a directory
+    let build_fids = |entries: &[(&str, u32, bool)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(name, icb_lbn, is_dir) in entries {
+            let mut fid = vec![0u8; 38];
+            fid[0..2].copy_from_slice(&257u16.to_le_bytes());
+            fid[18] = if is_dir { 0x02 } else { 0x00 };
+            let l_fi = 1 + name.len();
+            fid[19] = l_fi as u8;
+            fid[20..24].copy_from_slice(&(SEC as u32).to_le_bytes());
+            fid[24..28].copy_from_slice(&icb_lbn.to_le_bytes());
+            fid[28..30].copy_from_slice(&0u16.to_le_bytes());
+            fid[36..38].copy_from_slice(&0u16.to_le_bytes()); // L_IU = 0
+            fid.push(8); // CS0 8-bit
+            fid.extend_from_slice(name.as_bytes());
+            while !fid.len().is_multiple_of(4) {
+                fid.push(0);
+            }
+            out.extend_from_slice(&fid);
+        }
+        out
+    };
+
+    // 4. File Set Descriptor at LBN 0 -> Root ICB at LBN 1
+    let mut fsd = vec![0u8; SEC];
+    fsd[0..2].copy_from_slice(&256u16.to_le_bytes());
+    fsd[400..404].copy_from_slice(&(SEC as u32).to_le_bytes());
+    fsd[404..408].copy_from_slice(&1u32.to_le_bytes());
+    fsd[408..410].copy_from_slice(&0u16.to_le_bytes());
+    put_sec(&mut img, PART_START, &fsd);
+
+    // Root dir (LBN 1 -> LBN 2)
+    let root_fids = build_fids(&[("efi", 3, true), ("sources", 7, true)]);
+    put_sec(&mut img, PART_START + 1, &build_fe(4, root_fids.len() as u64, 2));
+    put_sec(&mut img, PART_START + 2, &root_fids);
+
+    // `efi` dir (LBN 3 -> LBN 4)
+    let efi_fids = build_fids(&[("boot", 5, true)]);
+    put_sec(&mut img, PART_START + 3, &build_fe(4, efi_fids.len() as u64, 4));
+    put_sec(&mut img, PART_START + 4, &efi_fids);
+
+    // `efi/boot` dir (LBN 5 -> LBN 6)
+    let efi_boot_fids = build_fids(&[("bootx64.efi", 9, false)]);
+    put_sec(
+        &mut img,
+        PART_START + 5,
+        &build_fe(4, efi_boot_fids.len() as u64, 6),
+    );
+    put_sec(&mut img, PART_START + 6, &efi_boot_fids);
+
+    // `sources` dir (LBN 7 -> LBN 8)
+    let sources_fids = build_fids(&[("boot.wim", 10, false), ("install.wim", 11, false)]);
+    put_sec(
+        &mut img,
+        PART_START + 7,
+        &build_fe(4, sources_fids.len() as u64, 8),
+    );
+    put_sec(&mut img, PART_START + 8, &sources_fids);
+
+    // File FEs (LBN 9, 10, 11)
+    put_sec(
+        &mut img,
+        PART_START + 9,
+        &build_fe(5, efi_boot_bytes.len() as u64, efi_data_lbn),
+    );
+    put_sec(
+        &mut img,
+        PART_START + 10,
+        &build_fe(5, boot_wim_bytes.len() as u64, boot_data_lbn),
+    );
+    put_sec(
+        &mut img,
+        PART_START + 11,
+        &build_fe(5, install_wim_bytes.len() as u64, inst_data_lbn),
+    );
+
+    // File data payloads
+    let write_at_lbn = |img: &mut [u8], lbn: u32, payload: &[u8]| {
+        let start = (PART_START + lbn) as usize * SEC;
+        img[start..start + payload.len()].copy_from_slice(payload);
+    };
+    write_at_lbn(&mut img, efi_data_lbn, efi_boot_bytes);
+    write_at_lbn(&mut img, boot_data_lbn, boot_wim_bytes);
+    write_at_lbn(&mut img, inst_data_lbn, install_wim_bytes);
+
+    img
+}
+
+#[test]
+fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
+    let dir = TempDir::new().unwrap();
+
+    let efi_payload = b"MZ_FAKE_BOOTX64_EFI_BINARY";
+    let boot_wim_payload = build_synthetic_wim(2, 4096);
+    // 6 data resources * 32 KiB = 192 KiB; we'll set wim_split_bytes = 80 KiB so it splits into 3 .swm parts!
+    let install_wim_payload = build_synthetic_wim(6, 32 * 1024);
+
+    let iso_bytes = build_synthetic_windows_udf_iso(
+        "WIN11_TEST",
+        efi_payload,
+        &boot_wim_payload,
+        &install_wim_payload,
+    );
+    let iso_path = dir.path().join("Win11_Test.iso");
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    // 1. Inspect image -> must recognize as WindowsIso + UDF + label
+    let info = inspect_image(&iso_path).unwrap();
+    assert!(info.has_udf);
+    assert_eq!(info.kind, ImageKind::WindowsIso);
+    assert_eq!(info.volume_label.as_deref(), Some("WIN11_TEST"));
+    assert_eq!(info.install_wim_size, Some(install_wim_payload.len() as u64));
+
+    // Confirm archive reader directly sees all files
+    let archive = IsoArchive::open(&iso_path).unwrap();
+    assert!(archive.is_udf());
+    assert_eq!(archive.list_entries().unwrap().len(), 6); // 3 dirs + 3 files
+
+    // 2. Flash onto a 64 MiB MockDevice using FlashMode::Auto (routes to ISO + GPT + FAT32 + WIM split!)
+    let usb_path = dir.path().join("mock_usb_64m.bin");
+    let mock = MockDevice::create("usb1", &usb_path, 64 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+    let engine = FlashEngine::new(&backend);
+
+    let opts = FlashOptions {
+        mode: FlashMode::Auto,
+        partition_scheme: PartitionScheme::Gpt,
+        wim_split_bytes: 80 * 1024, // Force multi-part .swm split
+        ..FlashOptions::default()
+    };
+
+    let report = engine
+        .flash(&iso_path, "usb1", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+
+    assert_eq!(report.effective_mode, FlashMode::Iso);
+    assert_eq!(report.files_extracted, Some(3));
+    let parts = report.wim_parts_created.expect("install.wim should be split");
+    assert!(parts >= 3, "expected >=3 .swm parts, got {parts}");
+
+    // 3. Validate GPT Primary & Backup headers directly on the mock USB
+    let mut raw_usb = File::open(&usb_path).unwrap();
+    let mut sector0 = [0u8; 512];
+    let mut sector1 = [0u8; 512];
+    raw_usb.read_exact(&mut sector0).unwrap();
+    raw_usb.read_exact(&mut sector1).unwrap();
+    assert_eq!(sector0[450], 0xEE); // Protective MBR
+    assert_eq!(&sector0[510..512], &[0x55, 0xAA]);
+    assert_eq!(&sector1[0..8], b"EFI PART"); // Primary GPT
+
+    let last_lba_off = (64 * 1024 * 1024) - 512;
+    raw_usb.seek(SeekFrom::Start(last_lba_off)).unwrap();
+    let mut backup_hdr = [0u8; 512];
+    raw_usb.read_exact(&mut backup_hdr).unwrap();
+    assert_eq!(&backup_hdr[0..8], b"EFI PART"); // Backup GPT
+
+    // 4. Mount the written FAT32 partition directly from the mock USB and verify every file & .swm part!
+    let mut handle = backend.open_rw(&mock.info).unwrap();
+    let total_lbas = (64 * 1024 * 1024u64) / 512;
+    let start_lba = 2048u64;
+    let last_usable_lba = total_lbas - 1 - 32 - 1;
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba,
+        sector_count: last_usable_lba - start_lba + 1,
+        byte_offset: start_lba * 512,
+        byte_length: (last_usable_lba - start_lba + 1) * 512,
+    };
+
+    let io = AlignedPartitionIo::new(&mut *handle, &layout);
+    let fat = FileSystem::new(io, FsOptions::new()).unwrap();
+    let root = fat.root_dir();
+
+    // Check efi/boot/bootx64.efi
+    let mut read_efi = Vec::new();
+    root.open_file("efi/boot/bootx64.efi")
+        .unwrap()
+        .read_to_end(&mut read_efi)
+        .unwrap();
+    assert_eq!(read_efi, efi_payload);
+
+    // Check sources/boot.wim
+    let mut read_boot = Vec::new();
+    root.open_file("sources/boot.wim")
+        .unwrap()
+        .read_to_end(&mut read_boot)
+        .unwrap();
+    assert_eq!(read_boot, boot_wim_payload);
+
+    // Check every split .swm file (install.swm, install2.swm, ...)
+    let mut total_data_resources = 0usize;
+    let mut saw_metadata_in_part1 = false;
+
+    for part_idx in 1..=parts {
+        let name = if part_idx == 1 {
+            "sources/install.swm".to_string()
+        } else {
+            format!("sources/install{part_idx}.swm")
+        };
+        let mut swm_bytes = Vec::new();
+        root.open_file(&name)
+            .unwrap_or_else(|e| panic!("missing {name}: {e}"))
+            .read_to_end(&mut swm_bytes)
+            .unwrap();
+
+        assert!(swm_bytes.len() as u64 <= opts.wim_split_bytes);
+
+        let hdr_arr: [u8; 208] = swm_bytes[..208].try_into().unwrap();
+        let hdr = WimHeader::parse(&hdr_arr).unwrap();
+        assert_eq!(hdr.part_number, part_idx as u16);
+        assert_eq!(hdr.total_parts, parts as u16);
+        assert_ne!(hdr.flags & FLAG_HEADER_SPANNED, 0);
+        assert_eq!(hdr.guid, [0xAA; 16]);
+
+        // Parse lookup table for this part
+        let tbl_start = hdr.offset_table.offset as usize;
+        let tbl_end = tbl_start + hdr.offset_table.size_in_wim as usize;
+        for chunk in swm_bytes[tbl_start..tbl_end].as_chunks::<RESHDR_DISK_SIZE>().0 {
+            let entry = WimLookupEntry::parse(chunk);
+            assert_eq!(entry.part_number, part_idx as u16);
+            let res_start = entry.hdr.offset as usize;
+            let res_end = res_start + entry.hdr.size_in_wim as usize;
+            assert!(res_end <= tbl_start);
+            if (entry.hdr.flags & RESHDR_FLAG_METADATA) != 0 {
+                assert_eq!(part_idx, 1, "metadata must only reside in part 1");
+                saw_metadata_in_part1 = true;
+            } else {
+                total_data_resources += 1;
+            }
+        }
+    }
+
+    assert!(saw_metadata_in_part1);
+    assert_eq!(total_data_resources, 6);
+}
+
+#[test]
+fn verify_raw_device_detects_corrupted_byte() {
+    use beagle_core::flash::verify::verify_raw_device;
+
+    let dir = TempDir::new().unwrap();
+    let img_bytes = build_fake_mbr_image(64 * 1024);
+    let img_path = dir.path().join("disk.img");
+    fs::write(&img_path, &img_bytes).unwrap();
+
+    let mock = MockDevice::create("usb2", dir.path().join("usb2.bin"), 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+    let engine = FlashEngine::new(&backend);
+
+    let report = engine
+        .flash(
+            &img_path,
+            "usb2",
+            &FlashOptions::default(),
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let expected = report.sha256.unwrap();
+
+    // Flip a single bit on the backing device
+    {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&mock.backing_file)
+            .unwrap();
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x01;
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        f.write_all(&b).unwrap();
+    }
+
+    let err = verify_raw_device(
+        &backend,
+        &mock.info,
+        img_bytes.len() as u64,
+        &expected,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, BeagleError::VerificationFailed { .. }));
+}
+
+#[test]
+fn iso9660_standard_iso_and_mbr_fat32_extraction() {
+    const SEC: usize = 2048;
+    let dir = TempDir::new().unwrap();
+
+    // Build a minimal valid ISO9660 image with 1 file: `hello.txt`
+    let file_data = b"Hello from ISO9660!";
+    let mut iso = vec![0u8; 24 * SEC];
+
+    // Sector 16: Primary Volume Descriptor
+    let pvd = &mut iso[16 * SEC..17 * SEC];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    pvd[40..49].copy_from_slice(b"ISO_LABEL");
+    // Root directory record at offset 156 (34 bytes), pointing to sector 18 (len 2048)
+    let root_rec = &mut pvd[156..190];
+    root_rec[0] = 34;
+    root_rec[2..6].copy_from_slice(&18u32.to_le_bytes());
+    root_rec[10..14].copy_from_slice(&(SEC as u32).to_le_bytes());
+    root_rec[25] = 0x02; // directory
+    root_rec[32] = 1;
+    root_rec[33] = 0x00;
+
+    // Sector 17: Volume Descriptor Set Terminator
+    let term = &mut iso[17 * SEC..18 * SEC];
+    term[0] = 255;
+    term[1..6].copy_from_slice(b"CD001");
+    term[6] = 1;
+
+    // Sector 18: Root directory entries (".", "..", "HELLO.TXT;1" -> sector 19)
+    let root_dir = &mut iso[18 * SEC..19 * SEC];
+    // "."
+    root_dir[0] = 34;
+    root_dir[2..6].copy_from_slice(&18u32.to_le_bytes());
+    root_dir[10..14].copy_from_slice(&(SEC as u32).to_le_bytes());
+    root_dir[25] = 0x02;
+    root_dir[32] = 1;
+    root_dir[33] = 0x00;
+    // ".."
+    root_dir[34] = 34;
+    root_dir[36..40].copy_from_slice(&18u32.to_le_bytes());
+    root_dir[44..48].copy_from_slice(&(SEC as u32).to_le_bytes());
+    root_dir[59] = 0x02;
+    root_dir[66] = 1;
+    root_dir[67] = 0x01;
+    // "HELLO.TXT;1" (len 11 -> record len 33 + 11 = 44)
+    let name = b"HELLO.TXT;1";
+    let rec_off = 68;
+    root_dir[rec_off] = (33 + name.len()) as u8;
+    root_dir[rec_off + 2..rec_off + 6].copy_from_slice(&19u32.to_le_bytes());
+    root_dir[rec_off + 10..rec_off + 14].copy_from_slice(&(file_data.len() as u32).to_le_bytes());
+    root_dir[rec_off + 25] = 0x00;
+    root_dir[rec_off + 32] = name.len() as u8;
+    root_dir[rec_off + 33..rec_off + 33 + name.len()].copy_from_slice(name);
+
+    // Sector 19: File payload
+    iso[19 * SEC..19 * SEC + file_data.len()].copy_from_slice(file_data);
+
+    let iso_path = dir.path().join("simple.iso");
+    fs::write(&iso_path, &iso).unwrap();
+
+    let info = inspect_image(&iso_path).unwrap();
+    assert!(info.has_iso9660);
+    assert_eq!(info.kind, ImageKind::StandardIso);
+    assert_eq!(info.volume_label.as_deref(), Some("ISO_LABEL"));
+
+    let usb_path = dir.path().join("mbr_usb.bin");
+    let mock = MockDevice::create("usb_mbr", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+    let engine = FlashEngine::new(&backend);
+
+    let opts = FlashOptions {
+        mode: FlashMode::Iso,
+        partition_scheme: PartitionScheme::Mbr,
+        ..FlashOptions::default()
+    };
+
+    let report = engine
+        .flash(&iso_path, "usb_mbr", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert_eq!(report.effective_mode, FlashMode::Iso);
+    assert_eq!(report.files_extracted, Some(1));
+
+    // Verify MBR bootable FAT32 LBA entry (0x0C) at LBA 0
+    let mut mbr = [0u8; 512];
+    File::open(&usb_path).unwrap().read_exact(&mut mbr).unwrap();
+    assert_eq!(mbr[446], 0x80);
+    assert_eq!(mbr[450], 0x0C);
+    assert_eq!(&mbr[510..512], &[0x55, 0xAA]);
+
+    // Mount FAT32 partition and read back HELLO.TXT
+    let start_lba = u32::from_le_bytes(mbr[454..458].try_into().unwrap()) as u64;
+    let sectors = u32::from_le_bytes(mbr[458..462].try_into().unwrap()) as u64;
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Mbr,
+        sector_size: 512,
+        start_lba,
+        sector_count: sectors,
+        byte_offset: start_lba * 512,
+        byte_length: sectors * 512,
+    };
+    let mut handle = backend.open_rw(&mock.info).unwrap();
+    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let mut out = Vec::new();
+    fat.root_dir()
+        .open_file("HELLO.TXT")
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out, file_data);
+}
+
+#[test]
+fn large_240gib_sparse_device_gpt_and_fat32_format_succeeds() {
+    use beagle_core::partition::create_single_partition;
+    use beagle_core::partition::fat32::{create_fat_file, format_and_open_fat32};
+
+    let dir = TempDir::new().unwrap();
+    let sparse_path = dir.path().join("usb_240gib.bin");
+    let size_240gib = 240u64 * 1024 * 1024 * 1024;
+    let mock = MockDevice::create("bigusb", &sparse_path, size_240gib).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let mut handle = backend.open_rw(&mock.info).unwrap();
+    let layout = create_single_partition(&mut *handle, PartitionScheme::Gpt, "WIN7_USB").unwrap();
+    let fs = format_and_open_fat32(&mut *handle, &layout, "WIN7_USB").unwrap();
+
+    let mut f = create_fat_file(&fs, "efi/boot/bootx64.efi").unwrap();
+    f.write_all(b"UEFI_TEST_OK").unwrap();
+    f.flush().unwrap();
+    drop(f);
+    fs.unmount().unwrap();
+}

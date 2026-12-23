@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/beagle-core",
+    "crates/beagle-cli",
+    "crates/beagle-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+crc32fast = "1"
+fatfs = "0.3"
+flate2 = "1"
+libc = "0.2"
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+xz2 = "0.1"
+zstd = "0.13"
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+tempfile = "3"

@@ -1,0 +1,16 @@
+[package]
+name = "beagle-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for creating bootable USB drives on macOS and Linux"
+
+[[bin]]
+name = "beagle"
+path = "src/main.rs"
+
+[dependencies]
+beagle-core = { path = "../beagle-core" }
+clap.workspace = true
+indicatif.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,401 @@
+use beagle_core::{
+    CancelToken, DeviceFilter, DeviceSafetyPolicy, FlashEngine, FlashMode, FlashOptions,
+    FlashStage, FnProgress, PartitionScheme, ProgressEvent, default_backend, inspect_image,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressStyle};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Mutex;
+
+#[derive(Parser)]
+#[command(
+    name = "beagle",
+    version,
+    about = "Cross-platform bootable USB creator for macOS and Linux"
+)]
+struct Cli {
+    /// Emit machine-readable JSON output (NDJSON events during flash)
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List available target block devices
+    List {
+        /// Include internal/system and virtual disks
+        #[arg(long)]
+        all: bool,
+    },
+    /// Inspect an ISO or raw disk image without writing anything
+    Inspect {
+        /// Path to `.iso`, `.img`, `.raw`, `.gz`, `.xz`, or `.zst` image
+        image: PathBuf,
+        /// List files inside an ISO9660/UDF archive
+        #[arg(long)]
+        files: bool,
+    },
+    /// Flash an image to a target USB device
+    Flash {
+        /// Source image file path
+        image: PathBuf,
+        /// Target whole block device (e.g., /dev/disk4 on macOS, /dev/sdb on Linux)
+        target: String,
+        /// Flashing mode: auto, raw (DD), or iso (partition + FAT32 + extract/WIM-split)
+        #[arg(long, value_enum, default_value_t = CliFlashMode::Auto)]
+        mode: CliFlashMode,
+        /// Partition table scheme used in `iso` mode
+        #[arg(long, value_enum, default_value_t = CliPartitionScheme::Gpt)]
+        scheme: CliPartitionScheme,
+        /// Custom FAT32 volume label (up to 11 ASCII chars) used in `iso` mode
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip read-back SHA-256 verification after raw writes
+        #[arg(long)]
+        no_verify: bool,
+        /// Eject the device after flashing completes
+        #[arg(long)]
+        eject: bool,
+        /// Skip interactive destructive-write confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Allow flashing non-removable/virtual devices (DANGEROUS; still blocks OS root mounts)
+        #[arg(long)]
+        allow_unsafe: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliFlashMode {
+    Auto,
+    Raw,
+    Iso,
+}
+
+impl From<CliFlashMode> for FlashMode {
+    fn from(value: CliFlashMode) -> Self {
+        match value {
+            CliFlashMode::Auto => FlashMode::Auto,
+            CliFlashMode::Raw => FlashMode::Raw,
+            CliFlashMode::Iso => FlashMode::Iso,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPartitionScheme {
+    Gpt,
+    Mbr,
+}
+
+impl From<CliPartitionScheme> for PartitionScheme {
+    fn from(value: CliPartitionScheme) -> Self {
+        match value {
+            CliPartitionScheme::Gpt => PartitionScheme::Gpt,
+            CliPartitionScheme::Mbr => PartitionScheme::Mbr,
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if std::env::args().any(|a| a == "--json") {
+                let obj = serde_json::json!({
+                    "error": err.code(),
+                    "message": err.to_string(),
+                });
+                println!("{obj}");
+            } else {
+                eprintln!("Error [{}]: {err}", err.code());
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> beagle_core::Result<()> {
+    match cli.command {
+        Commands::List { all } => {
+            let backend = default_backend();
+            let filter = if all {
+                DeviceFilter::all()
+            } else {
+                DeviceFilter::removable_only()
+            };
+            let devices = backend.list_devices(&filter)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&devices).unwrap());
+                return Ok(());
+            }
+
+            if devices.is_empty() {
+                println!("No removable USB/SD drives detected. Pass --all to inspect all disks.");
+                return Ok(());
+            }
+
+            println!(
+                "{:<14} {:<12} {:<11} {:<10} NAME",
+                "DEVICE", "SIZE", "BUS", "STATUS"
+            );
+            for dev in devices {
+                let status = if dev.is_system {
+                    "SYSTEM"
+                } else if dev.is_virtual {
+                    "VIRTUAL"
+                } else if dev.is_read_only {
+                    "READ-ONLY"
+                } else if dev.is_removable {
+                    "REMOVABLE"
+                } else {
+                    "INTERNAL"
+                };
+                println!(
+                    "{:<14} {:<12} {:<11} {:<10} {}",
+                    dev.device_path.display(),
+                    format_bytes(dev.size_bytes),
+                    dev.bus_type.to_string(),
+                    status,
+                    dev.name
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Inspect { image, files } => {
+            let info = inspect_image(&image)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                return Ok(());
+            }
+
+            println!("Image:            {}", info.path.display());
+            println!("Kind:             {}", info.kind);
+            println!("File Size:        {}", format_bytes(info.file_size));
+            println!("Compression:      {}", info.compression);
+            if let Some(lbl) = &info.volume_label {
+                println!("Volume Label:     {lbl}");
+            }
+            println!(
+                "Signatures:       MBR={} GPT={} ISO9660={} UDF={}",
+                info.has_mbr, info.has_gpt, info.has_iso9660, info.has_udf
+            );
+            if let Some(wim_sz) = info.install_wim_size {
+                println!(
+                    "install.wim:      {} {}",
+                    format_bytes(wim_sz),
+                    if info.has_large_wim {
+                        "(>4 GiB, will auto-split to .swm)"
+                    } else {
+                        "(fits FAT32)"
+                    }
+                );
+            }
+            println!("Recommended Mode: {:?}", info.recommended_mode);
+            if files && (info.has_iso9660 || info.has_udf) {
+                let archive = beagle_core::image::IsoArchive::open(&image)?;
+                let entries = archive.list_entries()?;
+                let file_count = entries
+                    .iter()
+                    .filter(|e| e.kind == beagle_core::image::ArchiveEntryKind::File)
+                    .count();
+                let dir_count = entries.len() - file_count;
+                let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+                println!(
+                    "Archive ({}):   {} files, {} dirs, {} total",
+                    if archive.is_udf() { "UDF" } else { "ISO9660" },
+                    file_count,
+                    dir_count,
+                    format_bytes(total_bytes)
+                );
+                for e in entries.iter().take(40) {
+                    println!("  {:<10} {}", format_bytes(e.size), e.path);
+                }
+                if entries.len() > 40 {
+                    println!("  ... ({} more entries)", entries.len() - 40);
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Flash {
+            image,
+            target,
+            mode,
+            scheme,
+            label,
+            no_verify,
+            eject,
+            yes,
+            allow_unsafe,
+        } => {
+            let backend = default_backend();
+            let device = backend.resolve_device(&target)?;
+            let safety = DeviceSafetyPolicy {
+                allow_unsafe_target: allow_unsafe,
+            };
+            safety.validate_target(&device)?;
+
+            if !yes && !cli.json {
+                println!("WARNING: ALL DATA ON THE TARGET DEVICE WILL BE PERMANENTLY ERASED!");
+                println!("  Source image:  {}", image.display());
+                println!(
+                    "  Target device: {} ({}, {}, {})",
+                    device.device_path.display(),
+                    device.name,
+                    format_bytes(device.size_bytes),
+                    device.bus_type
+                );
+                print!("Type 'yes' to continue: ");
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                if input.trim() != "yes" {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+
+            let options = FlashOptions {
+                mode: mode.into(),
+                partition_scheme: scheme.into(),
+                volume_label: label,
+                verify: !no_verify,
+                eject,
+                safety,
+                ..FlashOptions::default()
+            };
+
+            let cancel = CancelToken::new();
+            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
+
+            let reporter = FnProgress(|event: ProgressEvent| {
+                if cli.json {
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        println!("{line}");
+                    }
+                    return;
+                }
+
+                let mut guard = bar_slot.lock().unwrap();
+                match event {
+                    ProgressEvent::StageChanged { stage, message } => {
+                        if let Some(pb) = guard.take() {
+                            pb.finish_and_clear();
+                        }
+                        if stage == FlashStage::Completed {
+                            println!("✓ {message}");
+                        } else {
+                            println!("→ {message}");
+                        }
+                    }
+                    ProgressEvent::BytesProgress {
+                        stage,
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    } => {
+                        let pb = guard.get_or_insert_with(|| {
+                            let pb = match bytes_total {
+                                Some(total) => ProgressBar::new(total),
+                                None => ProgressBar::new_spinner(),
+                            };
+                            let template = if bytes_total.is_some() {
+                                "{prefix:>10} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
+                            } else {
+                                "{prefix:>10} {spinner} {bytes} ({bytes_per_sec})"
+                            };
+                            pb.set_style(
+                                ProgressStyle::with_template(template)
+                                    .unwrap()
+                                    .progress_chars("=> "),
+                            );
+                            pb
+                        });
+                        let prefix = match stage {
+                            FlashStage::Writing => "Writing",
+                            FlashStage::Verifying => "Verifying",
+                            FlashStage::Extracting => "Extracting",
+                            FlashStage::SplittingWim => "Split WIM",
+                            _ => "Working",
+                        };
+                        pb.set_prefix(prefix);
+                        if let Some(total) = bytes_total {
+                            pb.set_length(total);
+                        }
+                        pb.set_position(bytes_done);
+                    }
+                    ProgressEvent::FileProgress {
+                        path,
+                        files_done,
+                        files_total,
+                    } => {
+                        let pb = guard.get_or_insert_with(|| {
+                            let pb = ProgressBar::new(files_total as u64);
+                            pb.set_style(
+                                ProgressStyle::with_template(
+                                    "{prefix:>10} [{bar:35.green/blue}] {pos}/{len} {msg}",
+                                )
+                                .unwrap()
+                                .progress_chars("=> "),
+                            );
+                            pb
+                        });
+                        pb.set_prefix("Extract");
+                        pb.set_length(files_total as u64);
+                        pb.set_position(files_done as u64);
+                        pb.set_message(path);
+                    }
+                    ProgressEvent::Warning { message } => {
+                        eprintln!("⚠ {message}");
+                    }
+                }
+            });
+
+            let engine = FlashEngine::new(backend.as_ref());
+            let report = engine.flash(&image, &target, &options, &reporter, &cancel)?;
+
+            if let Some(pb) = bar_slot.lock().unwrap().take() {
+                pb.finish_and_clear();
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Done in {:.2}s — wrote {} ({:?} mode){}",
+                    report.elapsed_ms as f64 / 1000.0,
+                    format_bytes(report.bytes_written),
+                    report.effective_mode,
+                    if report.verified { " [verified]" } else { "" }
+                );
+                if let Some(hash) = report.sha256 {
+                    println!("SHA-256: {hash}");
+                }
+            }
+            Ok(())
+        }
+    }
+}

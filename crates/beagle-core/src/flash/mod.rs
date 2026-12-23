@@ -1,0 +1,174 @@
+pub mod iso;
+pub mod raw;
+pub mod verify;
+
+use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
+use crate::image::{ImageInfo, RecommendedFlashMode, inspect_image};
+use crate::partition::PartitionScheme;
+use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
+use crate::{BeagleError, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::Instant;
+
+/// How an image should be written to the target USB device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashMode {
+    /// Automatically choose raw/DD for hybrid/raw images and GPT+FAT32 extraction for Windows/standard ISOs.
+    #[default]
+    Auto,
+    /// Raw sector-by-sector write (DD mode).
+    Raw,
+    /// Partition (GPT/MBR) + format FAT32 + extract ISO/UDF contents (splitting `install.wim` > 4 GiB).
+    Iso,
+}
+
+/// Configuration for a flash operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashOptions {
+    pub mode: FlashMode,
+    pub partition_scheme: PartitionScheme,
+    pub volume_label: Option<String>,
+    pub verify: bool,
+    pub eject: bool,
+    pub safety: DeviceSafetyPolicy,
+    /// Max part size in bytes when splitting WIM files (defaults to 3,800 MiB, safely under FAT32's 4 GiB - 1 limit).
+    pub wim_split_bytes: u64,
+}
+
+impl Default for FlashOptions {
+    fn default() -> Self {
+        Self {
+            mode: FlashMode::Auto,
+            partition_scheme: PartitionScheme::Gpt,
+            volume_label: None,
+            verify: true,
+            eject: false,
+            safety: DeviceSafetyPolicy::strict(),
+            wim_split_bytes: 3_800 * 1024 * 1024,
+        }
+    }
+}
+
+/// Summary returned after a successful flash operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlashReport {
+    pub device: BlockDevice,
+    pub image: ImageInfo,
+    pub effective_mode: FlashMode,
+    pub bytes_written: u64,
+    pub files_extracted: Option<usize>,
+    pub wim_parts_created: Option<usize>,
+    pub sha256: Option<String>,
+    pub verified: bool,
+    pub elapsed_ms: u64,
+}
+
+/// High-level orchestrator for inspecting, validating, flashing, and verifying USB drives.
+pub struct FlashEngine<'a> {
+    backend: &'a dyn DeviceBackend,
+}
+
+impl<'a> FlashEngine<'a> {
+    pub fn new(backend: &'a dyn DeviceBackend) -> Self {
+        Self { backend }
+    }
+
+    pub fn flash(
+        &self,
+        image_path: impl AsRef<Path>,
+        target: &str,
+        options: &FlashOptions,
+        progress: &dyn ProgressReporter,
+        cancel: &CancelToken,
+    ) -> Result<FlashReport> {
+        let start = Instant::now();
+        cancel.check()?;
+
+        // 1. Inspect image
+        progress.on_event(ProgressEvent::StageChanged {
+            stage: FlashStage::Inspecting,
+            message: format!("Inspecting image {}", image_path.as_ref().display()),
+        });
+        let image_info = inspect_image(image_path.as_ref())?;
+
+        // 2. Resolve & validate target device safety
+        let device = self.backend.resolve_device(target)?;
+        options.safety.validate_target(&device)?;
+
+        if let Some(img_size) = image_info.uncompressed_size
+            && img_size > device.size_bytes
+        {
+            return Err(BeagleError::ImageTooLarge {
+                device: device.device_path.display().to_string(),
+                image_bytes: img_size,
+                device_bytes: device.size_bytes,
+            });
+        }
+
+        // 3. Determine effective mode
+        let effective_mode = match options.mode {
+            FlashMode::Auto => match image_info.recommended_mode {
+                RecommendedFlashMode::Raw => FlashMode::Raw,
+                RecommendedFlashMode::WindowsUefi | RecommendedFlashMode::IsoExtract => {
+                    FlashMode::Iso
+                }
+            },
+            explicit => explicit,
+        };
+
+        cancel.check()?;
+
+        // 4. Unmount any active partitions on the target drive
+        progress.on_event(ProgressEvent::StageChanged {
+            stage: FlashStage::Unmounting,
+            message: format!("Unmounting {}", device.device_path.display()),
+        });
+        self.backend.unmount(&device)?;
+
+        // 5. Execute selected mode
+        let mut report = match effective_mode {
+            FlashMode::Raw | FlashMode::Auto => raw::flash_raw(
+                self.backend,
+                &device,
+                &image_info,
+                options,
+                progress,
+                cancel,
+            )?,
+            FlashMode::Iso => iso::flash_iso(
+                self.backend,
+                &device,
+                &image_info,
+                options,
+                progress,
+                cancel,
+            )?,
+        };
+
+        // 6. Ask kernel to refresh partition table (best-effort)
+        if let Err(e) = self.backend.reread_partitions(&device) {
+            progress.on_event(ProgressEvent::Warning {
+                message: format!("partition table refresh warning: {e}"),
+            });
+        }
+
+        // 7. Optional eject
+        if options.eject {
+            progress.on_event(ProgressEvent::StageChanged {
+                stage: FlashStage::Ejecting,
+                message: format!("Ejecting {}", device.device_path.display()),
+            });
+            self.backend.eject(&device)?;
+        }
+
+        report.elapsed_ms = start.elapsed().as_millis() as u64;
+        progress.on_event(ProgressEvent::StageChanged {
+            stage: FlashStage::Completed,
+            message: "Flash completed successfully".into(),
+        });
+
+        Ok(report)
+    }
+}

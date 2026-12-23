@@ -1,0 +1,101 @@
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// High-level phase of a flash workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashStage {
+    Inspecting,
+    Unmounting,
+    Partitioning,
+    Formatting,
+    Writing,
+    Extracting,
+    SplittingWim,
+    Flushing,
+    Verifying,
+    Ejecting,
+    Completed,
+}
+
+/// Structured progress event emitted by `beagle-core`.
+///
+/// Designed to be serialized directly across JSON CLI output, Tauri IPC, or C-FFI callbacks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ProgressEvent {
+    StageChanged {
+        stage: FlashStage,
+        message: String,
+    },
+    BytesProgress {
+        stage: FlashStage,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+        bytes_per_sec: f64,
+    },
+    FileProgress {
+        path: String,
+        files_done: usize,
+        files_total: usize,
+    },
+    Warning {
+        message: String,
+    },
+}
+
+/// Sink for receiving progress events from `beagle-core`.
+pub trait ProgressReporter: Send + Sync {
+    fn on_event(&self, event: ProgressEvent);
+}
+
+/// No-op progress reporter for silent/library callers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopProgress;
+
+impl ProgressReporter for NoopProgress {
+    fn on_event(&self, _event: ProgressEvent) {}
+}
+
+/// Closure-backed progress reporter for ergonomic Rust callers.
+pub struct FnProgress<F>(pub F)
+where
+    F: Fn(ProgressEvent) + Send + Sync;
+
+impl<F> ProgressReporter for FnProgress<F>
+where
+    F: Fn(ProgressEvent) + Send + Sync,
+{
+    fn on_event(&self, event: ProgressEvent) {
+        (self.0)(event);
+    }
+}
+
+/// Cooperative cancellation token shared between a caller (CLI/GUI) and a running operation.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn check(&self) -> crate::Result<()> {
+        if self.is_cancelled() {
+            Err(crate::BeagleError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
