@@ -51,12 +51,14 @@ install -m 0755 "${BIN_DIR}/beagle-gui" "${APPDIR}/usr/bin/beagle-gui"
 install -m 0644 "${ROOT_DIR}/packaging/linux/beagle-gui.desktop" "${APPDIR}/beagle-gui.desktop"
 install -m 0644 "${ROOT_DIR}/packaging/linux/beagle-gui.desktop" \
   "${APPDIR}/usr/share/applications/beagle-gui.desktop"
-install -m 0644 "${ROOT_DIR}/packaging/assets/beagle.svg" "${APPDIR}/beagle.svg"
 install -m 0644 "${ROOT_DIR}/packaging/assets/beagle.svg" \
   "${APPDIR}/usr/share/icons/hicolor/scalable/apps/beagle.svg"
 python3 "${ROOT_DIR}/packaging/scripts/generate_icons.py" \
-  --png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/beagle.png" --size 256
-ln -sf beagle.svg "${APPDIR}/.DirIcon"
+  --png "${APPDIR}/beagle.png" --size 256
+chmod 0644 "${APPDIR}/beagle.png"
+install -m 0644 "${APPDIR}/beagle.png" \
+  "${APPDIR}/usr/share/icons/hicolor/256x256/apps/beagle.png"
+ln -sf beagle.png "${APPDIR}/.DirIcon"
 install -m 0644 "${ROOT_DIR}/packaging/linux/io.github.beagle.Beagle.metainfo.xml" \
   "${APPDIR}/usr/share/metainfo/io.github.beagle.Beagle.metainfo.xml"
 
