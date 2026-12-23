@@ -10,7 +10,10 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Linux `BLKRRPART` ioctl number (re-read partition table).
-const BLKRRPART: libc::c_ulong = 0x125f;
+const BLKRRPART: libc::Ioctl = 0x125f;
+
+/// Linux `BLKFLSBUF` ioctl number (flush & invalidate block device buffer cache).
+const BLKFLSBUF: libc::Ioctl = 0x1261;
 
 /// Linux block device backend using `/sys/block`, `/proc/mounts`, and block ioctls.
 #[derive(Debug, Default, Clone)]
@@ -220,6 +223,9 @@ impl DeviceBackend for LinuxBackend {
             .read(true)
             .open(&device.raw_path)
             .map_err(|e| map_open_error(e, &device.raw_path))?;
+        // Invalidate the kernel block buffer cache so verification reads back from media.
+        // Harmlessly returns ENOTTY on regular files (e.g., virtual disk images).
+        let _ = unsafe { libc::ioctl(file.as_raw_fd(), BLKFLSBUF) };
         Ok(Box::new(FileDeviceHandle::new(
             file,
             device.size_bytes,
@@ -233,7 +239,7 @@ impl DeviceBackend for LinuxBackend {
             .write(true)
             .open(&device.raw_path)
             .map_err(|e| map_open_error(e, &device.raw_path))?;
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART as _) };
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             return Err(BeagleError::PlatformError(format!(

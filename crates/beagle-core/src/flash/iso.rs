@@ -1,3 +1,6 @@
+use super::verify::{
+    ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_fat32_files,
+};
 use super::{FlashMode, FlashOptions, FlashReport, TargetSystem};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::inspect::FAT32_MAX_FILE_SIZE;
@@ -9,6 +12,7 @@ use crate::partition::{
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::windows::{extract_file_from_wim, split_wim, stage_windows_xp_usb_boot};
 use crate::{BeagleError, Result};
+use sha2::{Digest, Sha256};
 use std::io::{BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -31,6 +35,7 @@ pub fn flash_iso(
             reason: "ISO extraction mode requires an uncompressed .iso file".into(),
         });
     }
+    options.windows_unattend.validate()?;
 
     let archive = IsoArchive::open(&image.path)?;
     let entries = archive.list_entries()?;
@@ -131,6 +136,7 @@ pub fn flash_iso(
     let mut bytes_written: u64 = 0;
     let mut files_done: usize = 0;
     let mut wim_parts_created: Option<usize> = None;
+    let mut expected_files: Vec<ExpectedFatFile> = Vec::with_capacity(total_files + 8);
 
     let extract_start = Instant::now();
     let mut last_report = Instant::now();
@@ -194,6 +200,24 @@ pub fn flash_iso(
                 },
             )?;
 
+            if options.verify {
+                for digest in &split_res.part_digests {
+                    let rel_path = if parent_dir.is_empty() {
+                        digest.filename.clone()
+                    } else {
+                        format!("{parent_dir}/{}", digest.filename)
+                    };
+                    expected_files.push(ExpectedFatFile {
+                        path: rel_path,
+                        size: digest.total_bytes,
+                        check: ExpectedFileCheck::SplitWim {
+                            header: Box::new(digest.header),
+                            body_sha256: digest.body_sha256.clone(),
+                        },
+                    });
+                }
+            }
+
             wim_parts_created = Some(split_res.part_names.len());
             progress.on_event(ProgressEvent::StageChanged {
                 stage: FlashStage::Extracting,
@@ -215,6 +239,8 @@ pub fn flash_iso(
 
         let mut reader = archive.open_entry_reader(&entry.path)?;
         let mut out_file = create_fat_file(&fs, &entry.path)?;
+        let mut file_hasher = options.verify.then(Sha256::new);
+        let mut file_written: u64 = 0;
 
         loop {
             cancel.check()?;
@@ -222,7 +248,11 @@ pub fn flash_iso(
             if n == 0 {
                 break;
             }
+            if let Some(ref mut h) = file_hasher {
+                h.update(&copy_buf[..n]);
+            }
             out_file.write_all(&copy_buf[..n])?;
+            file_written += n as u64;
             bytes_written += n as u64;
 
             if last_report.elapsed() >= PROGRESS_INTERVAL {
@@ -237,6 +267,14 @@ pub fn flash_iso(
             }
         }
         out_file.flush()?;
+
+        if let Some(h) = file_hasher {
+            expected_files.push(ExpectedFatFile {
+                path: entry.path.clone(),
+                size: file_written,
+                check: ExpectedFileCheck::FullSha256(format_sha256_hex(&h.finalize())),
+            });
+        }
     }
 
     let secs = extract_start.elapsed().as_secs_f64().max(0.001);
@@ -284,6 +322,15 @@ pub fn flash_iso(
             out_file.write_all(&efi_bytes)?;
             out_file.flush()?;
             bytes_written += efi_bytes.len() as u64;
+            if options.verify {
+                expected_files.push(ExpectedFatFile {
+                    path: "efi/boot/bootx64.efi".into(),
+                    size: efi_bytes.len() as u64,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&Sha256::digest(
+                        &efi_bytes,
+                    ))),
+                });
+            }
             progress.on_event(ProgressEvent::Warning {
                 message: format!(
                     "Extracted authentic Windows UEFI bootloader efi/boot/bootx64.efi ({} bytes) from {src_wim}",
@@ -300,12 +347,61 @@ pub fn flash_iso(
         }
     }
 
+    // Windows 10/11 unattended & OOBE bypasses (`autounattend.xml`)
+    if image.kind == ImageKind::WindowsIso && options.windows_unattend.is_enabled() {
+        let arch = if entries
+            .iter()
+            .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootaa64.efi"))
+        {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        if let Some(xml) = options.windows_unattend.generate_xml(arch)? {
+            let xml_bytes = xml.as_bytes();
+            let mut out_file = create_fat_file(&fs, "autounattend.xml")?;
+            out_file.write_all(xml_bytes)?;
+            out_file.flush()?;
+            bytes_written += xml_bytes.len() as u64;
+            if options.verify {
+                expected_files.push(ExpectedFatFile {
+                    path: "autounattend.xml".into(),
+                    size: xml_bytes.len() as u64,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&Sha256::digest(
+                        xml_bytes,
+                    ))),
+                });
+            }
+            progress.on_event(ProgressEvent::Warning {
+                message: format!(
+                    "Generated autounattend.xml ({arch}, {} bytes) at volume root",
+                    xml_bytes.len()
+                ),
+            });
+        }
+    }
+
     // Windows XP / Server 2003 Legacy BIOS boot staging:
     // Stage NTLDR, NTDETECT.COM, BOOTFONT.BIN, patched TXTSETUP.SIF, and `\$WIN_NT$.~BT\`
     // boot-phase files so `SETUPLDR.BIN` boots XP Setup cleanly from USB-HDD.
     if bios_boot_target == BiosBootTarget::WindowsNtldr {
-        let staged_bytes = stage_windows_xp_usb_boot(&archive, &entries, &fs, cancel)?;
+        let (staged_bytes, staged_expected) =
+            stage_windows_xp_usb_boot(&archive, &entries, &fs, cancel)?;
         bytes_written += staged_bytes;
+        if options.verify {
+            // Deduplicate by lowercase path in case root files were overwritten (e.g. TXTSETUP.SIF)
+            for ef in staged_expected {
+                let key = ef.path.to_ascii_lowercase();
+                if let Some(slot) = expected_files
+                    .iter_mut()
+                    .find(|x| x.path.to_ascii_lowercase() == key)
+                {
+                    *slot = ef;
+                } else {
+                    expected_files.push(ef);
+                }
+            }
+        }
         progress.on_event(ProgressEvent::Warning {
             message: format!(
                 "Staged Windows XP Legacy BIOS USB boot files (NTLDR + $WIN_NT$.~BT, {} bytes)",
@@ -332,6 +428,15 @@ pub fn flash_iso(
     }
 
     handle.sync_all_data()?;
+    drop(handle);
+
+    // 6. Optional read-back SHA-256 verification of every extracted/generated file on FAT32
+    let verified = if options.verify {
+        verify_fat32_files(backend, device, &layout, &expected_files, progress, cancel)?;
+        true
+    } else {
+        false
+    };
 
     Ok(FlashReport {
         device: device.clone(),
@@ -343,7 +448,7 @@ pub fn flash_iso(
         files_extracted: Some(files_done),
         wim_parts_created,
         sha256: None,
-        verified: false,
+        verified,
         elapsed_ms: 0,
     })
 }

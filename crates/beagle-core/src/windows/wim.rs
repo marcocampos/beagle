@@ -1,5 +1,7 @@
+use crate::flash::verify::format_sha256_hex;
 use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
+use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 pub const WIM_MAGIC: &[u8; 8] = b"MSWIM\0\0\0";
@@ -149,10 +151,20 @@ impl WimHeader {
     }
 }
 
+/// Integrity metadata for a single generated `.swm` split part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwmPartDigest {
+    pub filename: String,
+    pub total_bytes: u64,
+    pub header: [u8; 208],
+    pub body_sha256: String,
+}
+
 /// Summary of a completed WIM split operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WimSplitResult {
     pub part_names: Vec<String>,
+    pub part_digests: Vec<SwmPartDigest>,
     pub total_bytes_written: u64,
 }
 
@@ -296,6 +308,7 @@ where
     // 5. Stream each part out using a 4 MiB BufWriter to coalesce small WIM resources & lookup entries
     let mut copy_buf = vec![0u8; 4 * 1024 * 1024]; // 4 MiB copy buffer
     let mut part_names = Vec::with_capacity(total_parts);
+    let mut part_digests = Vec::with_capacity(total_parts);
     let mut total_bytes_written: u64 = 0;
 
     for (idx, entries) in parts.into_iter().enumerate() {
@@ -305,6 +318,7 @@ where
         let filename = swm_part_filename(base_stem, part_num);
         let raw_out = create_part(part_num, &filename)?;
         let mut out = BufWriter::with_capacity(4 * 1024 * 1024, raw_out);
+        let mut body_hasher = Sha256::new();
 
         // Write placeholder 208-byte header
         out.seek(SeekFrom::Start(0))?;
@@ -345,6 +359,7 @@ where
                 cancel.check()?;
                 let want = (remaining as usize).min(copy_buf.len());
                 source.read_exact(&mut copy_buf[..want])?;
+                body_hasher.update(&copy_buf[..want]);
                 out.write_all(&copy_buf[..want])?;
                 remaining -= want as u64;
                 cur_offset += want as u64;
@@ -365,6 +380,7 @@ where
         let mut entry_raw = [0u8; RESHDR_DISK_SIZE];
         for entry in &updated_entries {
             entry.write_to(&mut entry_raw);
+            body_hasher.update(entry_raw);
             out.write_all(&entry_raw)?;
         }
         cur_offset += lookup_bytes_len;
@@ -374,7 +390,9 @@ where
         // Write XML data
         let xml_offset = cur_offset;
         if !xml_buf.is_empty() {
+            body_hasher.update(&xml_buf);
             out.write_all(&xml_buf)?;
+            cur_offset += xml_buf.len() as u64;
             total_bytes_written += xml_buf.len() as u64;
             on_bytes(xml_buf.len() as u64);
         }
@@ -414,15 +432,23 @@ where
             integrity: ResHdrShort::default(),
         };
 
+        let header_bytes = part_hdr.serialize();
         out.seek(SeekFrom::Start(0))?;
-        out.write_all(&part_hdr.serialize())?;
+        out.write_all(&header_bytes)?;
         out.flush()?;
 
+        part_digests.push(SwmPartDigest {
+            filename: filename.clone(),
+            total_bytes: cur_offset,
+            header: header_bytes,
+            body_sha256: format_sha256_hex(&body_hasher.finalize()),
+        });
         part_names.push(filename);
     }
 
     Ok(WimSplitResult {
         part_names,
+        part_digests,
         total_bytes_written,
     })
 }

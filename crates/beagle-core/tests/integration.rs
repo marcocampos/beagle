@@ -575,6 +575,7 @@ fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
         .unwrap();
 
     assert_eq!(report.effective_mode, FlashMode::Iso);
+    assert!(report.verified, "ISO mode should verify all extracted & split files");
     assert_eq!(report.files_extracted, Some(3));
     let parts = report.wim_parts_created.expect("install.wim should be split");
     assert!(parts >= 3, "expected >=3 .swm parts, got {parts}");
@@ -1123,4 +1124,138 @@ fn hybrid_iso_with_2048_byte_sector_gpt_detected_as_raw_mode() {
         info.recommended_mode,
         beagle_core::image::RecommendedFlashMode::Raw
     );
+}
+
+#[test]
+fn windows_unattend_xml_generation_validation_and_iso_verification() {
+    use beagle_core::WindowsUnattendOptions;
+
+    // Invalid username rejected
+    let bad = WindowsUnattendOptions {
+        local_account: Some("bad/user".into()),
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    let too_long = WindowsUnattendOptions {
+        local_account: Some("a_very_long_username_over_20".into()),
+        ..Default::default()
+    };
+    assert!(too_long.validate().is_err());
+
+    // Valid full preset + local user
+    let mut unattend = WindowsUnattendOptions::recommended_bypasses();
+    unattend.local_account = Some("Admin&1".into());
+    let xml = unattend.generate_xml("amd64").unwrap().unwrap();
+    assert!(xml.contains("BypassTPMCheck"));
+    assert!(xml.contains("BypassSecureBootCheck"));
+    assert!(xml.contains("BypassRAMCheck"));
+    assert!(xml.contains("BypassNRO"));
+    assert!(xml.contains("PreventDeviceEncryption"));
+    assert!(xml.contains("<ProtectYourPC>3</ProtectYourPC>"));
+    assert!(xml.contains("<Name>Admin&amp;1</Name>"));
+
+    // End-to-end: flash synthetic Windows ISO with autounattend.xml and verify read-back
+    let dir = TempDir::new().unwrap();
+    let efi_payload = b"MZ_FAKE_BOOTX64_EFI_BINARY";
+    let boot_wim = build_synthetic_wim(1, 2048);
+    let install_wim = build_synthetic_wim(2, 4096);
+    let iso_bytes =
+        build_synthetic_windows_udf_iso("WIN11_UNATT", efi_payload, &boot_wim, &install_wim);
+    let iso_path = dir.path().join("win11_unatt.iso");
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    let usb_path = dir.path().join("unatt_usb.bin");
+    let mock = MockDevice::create("usb_unatt", &usb_path, 64 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+    let engine = FlashEngine::new(&backend);
+
+    let opts = FlashOptions {
+        mode: FlashMode::Auto,
+        windows_unattend: unattend,
+        verify: true,
+        ..FlashOptions::default()
+    };
+    let report = engine
+        .flash(&iso_path, "usb_unatt", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(report.verified);
+
+    // Confirm autounattend.xml exists on FAT32 root
+    let total_lbas = (64 * 1024 * 1024u64) / 512;
+    let start_lba = 2048u64;
+    let last_usable_lba = total_lbas - 1 - 32 - 1;
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba,
+        sector_count: last_usable_lba - start_lba + 1,
+        byte_offset: start_lba * 512,
+        byte_length: (last_usable_lba - start_lba + 1) * 512,
+    };
+    let mut handle = backend.open_rw(&mock.info).unwrap();
+    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let mut written_xml = String::new();
+    fat.root_dir()
+        .open_file("autounattend.xml")
+        .unwrap()
+        .read_to_string(&mut written_xml)
+        .unwrap();
+    assert_eq!(written_xml, xml);
+}
+
+#[test]
+fn verify_fat32_files_detects_corrupted_file_byte() {
+    use beagle_core::flash::verify::{ExpectedFatFile, ExpectedFileCheck, verify_fat32_files};
+    use beagle_core::partition::create_single_partition;
+    use beagle_core::partition::fat32::{create_fat_file, format_and_open_fat32};
+
+    let dir = TempDir::new().unwrap();
+    let usb_path = dir.path().join("corrupt_fat.bin");
+    let mock = MockDevice::create("usb_cf", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let payload = b"TRUSTED_PAYLOAD_DATA_12345";
+    let layout = {
+        let mut handle = backend.open_rw(&mock.info).unwrap();
+        let layout = create_single_partition(&mut *handle, PartitionScheme::Gpt, "VERIFY_TEST").unwrap();
+        let fs = format_and_open_fat32(&mut *handle, &layout, "VERIFY_TEST").unwrap();
+        let mut f = create_fat_file(&fs, "test.bin").unwrap();
+        f.write_all(payload).unwrap();
+        f.flush().unwrap();
+        drop(f);
+        fs.unmount().unwrap();
+        handle.sync_all_data().unwrap();
+        layout
+    };
+
+    // Corrupt `test.bin` directly on the FAT32 volume
+    {
+        let mut handle = backend.open_rw(&mock.info).unwrap();
+        let fs = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+        let mut f = fs.root_dir().open_file("test.bin").unwrap();
+        f.write_all(b"X").unwrap();
+        f.flush().unwrap();
+        drop(f);
+        fs.unmount().unwrap();
+        handle.sync_all_data().unwrap();
+    }
+
+    let expected = vec![ExpectedFatFile {
+        path: "test.bin".into(),
+        size: payload.len() as u64,
+        check: ExpectedFileCheck::FullSha256(
+            "0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
+    }];
+    let err = verify_fat32_files(
+        &backend,
+        &mock.info,
+        &layout,
+        &expected,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, BeagleError::VerificationFailed { .. }));
 }

@@ -1,8 +1,10 @@
+use crate::flash::verify::{ExpectedFatFile, ExpectedFileCheck, format_sha256_hex};
 use crate::image::{ArchiveEntry, ArchiveEntryKind, IsoArchive};
 use crate::partition::fat32::create_fat_file;
 use crate::progress::CancelToken;
 use crate::Result;
 use fatfs::FileSystem;
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, Write};
 
 /// Stages Windows XP / Server 2003 Legacy BIOS USB boot files (`NTLDR`, `NTDETECT.COM`,
@@ -10,14 +12,16 @@ use std::io::{Read, Seek, Write};
 ///
 /// When `SETUPLDR.BIN` (chainloaded as `NTLDR`) boots from a USB hard disk (drive `0x80`)
 /// instead of an El Torito CD-ROM, it loads text-mode boot files from `\$WIN_NT$.~BT\`.
-/// Returns total extra bytes written.
+/// Returns `(extra_bytes_written, staged_file_digests)`.
 pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
     archive: &IsoArchive,
     entries: &[ArchiveEntry],
     fs: &FileSystem<T>,
     cancel: &CancelToken,
-) -> Result<u64> {
+) -> Result<(u64, Vec<ExpectedFatFile>)> {
     let mut bytes_written: u64 = 0;
+    let mut verified_files = Vec::new();
+    let mut buf = vec![0u8; 256 * 1024];
 
     // 1. Stage root loader files (`NTLDR`, `NTDETECT.COM`, `BOOTFONT.BIN`)
     let root_copies: &[(&str, &str)] = &[
@@ -32,9 +36,14 @@ pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
             && let Ok(mut reader) = archive.open_entry_reader(src)
         {
             let mut out = create_fat_file(fs, dest)?;
-            let copied = std::io::copy(&mut reader, &mut out)?;
+            let (copied, hash) = copy_and_hash(&mut reader, &mut out, &mut buf)?;
             out.flush()?;
             bytes_written += copied;
+            verified_files.push(ExpectedFatFile {
+                path: dest.to_string(),
+                size: copied,
+                check: ExpectedFileCheck::FullSha256(hash),
+            });
         }
     }
 
@@ -45,6 +54,7 @@ pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
         let mut raw = Vec::new();
         reader.read_to_end(&mut raw)?;
         let patched = patch_txtsetup_sif(&raw);
+        let hash = format_sha256_hex(&Sha256::digest(&patched));
 
         for dest in ["TXTSETUP.SIF", "$WIN_NT$.~BT/TXTSETUP.SIF"] {
             cancel.check()?;
@@ -52,6 +62,11 @@ pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
             out.write_all(&patched)?;
             out.flush()?;
             bytes_written += patched.len() as u64;
+            verified_files.push(ExpectedFatFile {
+                path: dest.to_string(),
+                size: patched.len() as u64,
+                check: ExpectedFileCheck::FullSha256(hash.clone()),
+            });
         }
     }
 
@@ -83,13 +98,37 @@ pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
         let dest = format!("$WIN_NT$.~BT/{orig_rel}");
         if let Ok(mut reader) = archive.open_entry_reader(&entry.path) {
             let mut out = create_fat_file(fs, &dest)?;
-            let copied = std::io::copy(&mut reader, &mut out)?;
+            let (copied, hash) = copy_and_hash(&mut reader, &mut out, &mut buf)?;
             out.flush()?;
             bytes_written += copied;
+            verified_files.push(ExpectedFatFile {
+                path: dest,
+                size: copied,
+                check: ExpectedFileCheck::FullSha256(hash),
+            });
         }
     }
 
-    Ok(bytes_written)
+    Ok((bytes_written, verified_files))
+}
+
+fn copy_and_hash<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok((total, format_sha256_hex(&hasher.finalize())))
 }
 
 fn is_xp_boot_phase_file(lower_name: &str) -> bool {

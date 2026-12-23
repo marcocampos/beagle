@@ -2,7 +2,7 @@ use beagle_core::device::MockBackend;
 use beagle_core::{
     BiosBootTarget, CancelToken, DeviceBackend, DeviceFilter, DeviceSafetyPolicy, FlashEngine,
     FlashMode, FlashOptions, FlashStage, FnProgress, MockDevice, PartitionScheme, ProgressEvent,
-    TargetSystem, default_backend, inspect_image,
+    TargetSystem, WindowsUnattendOptions, default_backend, inspect_image,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -78,6 +78,24 @@ enum Commands {
         /// Flash into a file-backed virtual USB image of SIZE_MIB MiB (for VM/QEMU testing; no root needed)
         #[arg(long)]
         virtual_size: Option<u64>,
+        /// Windows 11: bypass TPM 2.0, Secure Boot, CPU, and 4 GiB RAM checks (generates autounattend.xml)
+        #[arg(long)]
+        win_bypass_hw: bool,
+        /// Windows 11: bypass Microsoft Account / internet requirement during OOBE
+        #[arg(long)]
+        win_bypass_msa: bool,
+        /// Windows 10/11: pre-create a local Administrator account with this username
+        #[arg(long)]
+        win_local_user: Option<String>,
+        /// Windows 10/11: skip OOBE privacy & telemetry questions
+        #[arg(long)]
+        win_disable_privacy: bool,
+        /// Windows 10/11: disable automatic BitLocker device encryption
+        #[arg(long)]
+        win_disable_bitlocker: bool,
+        /// Windows 11 preset: enable --win-bypass-hw, --win-bypass-msa, --win-disable-privacy, and --win-disable-bitlocker
+        #[arg(long)]
+        win_defaults: bool,
     },
 }
 
@@ -281,6 +299,12 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             yes,
             allow_unsafe,
             virtual_size,
+            win_bypass_hw,
+            win_bypass_msa,
+            win_local_user,
+            win_disable_privacy,
+            win_disable_bitlocker,
+            win_defaults,
         } => {
             let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
                 if let Some(size_mib) = virtual_size {
@@ -322,6 +346,15 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 target_system.into()
             };
 
+            let windows_unattend = WindowsUnattendOptions {
+                bypass_hardware_checks: win_bypass_hw || win_defaults,
+                bypass_msa: win_bypass_msa || win_defaults,
+                local_account: win_local_user,
+                disable_privacy_questions: win_disable_privacy || win_defaults,
+                disable_bitlocker: win_disable_bitlocker || win_defaults,
+            };
+            windows_unattend.validate()?;
+
             let options = FlashOptions {
                 mode: mode.into(),
                 partition_scheme: scheme.map(Into::into),
@@ -330,6 +363,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 verify: !no_verify,
                 eject,
                 safety,
+                windows_unattend,
                 ..FlashOptions::default()
             };
 

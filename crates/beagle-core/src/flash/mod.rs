@@ -5,6 +5,7 @@ pub mod verify;
 use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
 use crate::image::{ImageInfo, RecommendedFlashMode, inspect_image};
 use crate::partition::{BiosBootTarget, PartitionScheme};
+use crate::windows::WindowsUnattendOptions;
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,9 @@ pub struct FlashOptions {
     pub safety: DeviceSafetyPolicy,
     /// Max part size in bytes when splitting WIM files (defaults to 3,800 MiB, safely under FAT32's 4 GiB - 1 limit).
     pub wim_split_bytes: u64,
+    /// Optional Windows 10/11 unattended installation & bypass options (`autounattend.xml`).
+    #[serde(default)]
+    pub windows_unattend: WindowsUnattendOptions,
 }
 
 impl Default for FlashOptions {
@@ -64,6 +68,7 @@ impl Default for FlashOptions {
             eject: false,
             safety: DeviceSafetyPolicy::strict(),
             wim_split_bytes: 3_800 * 1024 * 1024,
+            windows_unattend: WindowsUnattendOptions::default(),
         }
     }
 }
