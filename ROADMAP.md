@@ -6,12 +6,9 @@ A backlog of proposed features and enhancements to build on top of the current `
 
 ## 1. Windows Bootable USB Enhancements
 - [x] **Windows 11 Unattended & Bypass Options (`autounattend.xml`)** — Implemented via `WindowsUnattendOptions` and CLI flags (`--win-bypass-hw`, `--win-bypass-msa`, `--win-local-user`, `--win-disable-privacy`, `--win-disable-bitlocker`, `--win-defaults`).
-- [ ] **`exFAT + UEFI:NTFS` Dual-Partition Mode**
-  - Optional secondary layout (large exFAT data partition + 1 MiB FAT12/16 `UEFI:NTFS` bootloader partition carrying an exFAT/NTFS UEFI driver) for unmodified `>4 GiB` files or solid LZMS `.esd` images that cannot be split without recompression.
-- [ ] **Extended WIM Decompression (`wim_extract.rs`)**
-  - Add XPRESS and LZMS chunk decompression alongside the existing pure-Rust LZX decompressor for extracting `bootmgfw.efi` or inspecting arbitrary WIM/ESD archives.
-- [ ] **Windows XP USB Boot Hardening**
-  - Optional `migrate.inf` generation (drive-letter preservation so XP installs to the internal disk cleanly) and USB boot-start registry tweaks to avoid `STOP 0x7B` across diverse USB host controllers.
+- [x] **`exFAT + UEFI:EXFAT` Dual-Partition Mode** — Implemented pure-Rust exFAT formatter/writer/verifier (`partition/exfat.rs`), GPT/MBR dual-partition layout (`create_dual_exfat_uefi_partitions`), standalone 9 KiB `#![no_std]` pure-Rust UEFI `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` exFAT driver & chainloader (`uefi-exfat/`), `--fs exfat` / auto-upgrade for `>4 GiB` `.esd`/non-WIM files, and optional `--uefi-esp-efi` custom override. Verified booting Windows 11 25H2 with an unsplit 6.8 GiB `install.wim` live in QEMU/OVMF.
+- [x] **Extended WIM Decompression (`wim_extract.rs`)** — Added pure-Rust XPRESS (MS-XCA LZ77+Huffman), LZMS (range decoder + adaptive Huffman + LZ77/delta + x86 filter), and solid `.esd` container extraction alongside LZX.
+- [x] **Windows XP USB Boot Hardening** — Implemented `migrate.inf` drive-letter pinning (`\DosDevices\U:` via exact 12-byte MBR signature + partition byte offset so internal disk keeps `C:`) and USB boot-start driver injection (`usbehci`, `usbohci`, `usbuhci`, `usbhub`, `usbstor`) into `[BootBusExtenders.Load]` / `[BootBusExtenders]` in `TXTSETUP.SIF`. Verified live in QEMU Legacy BIOS.
 
 ## 2. Linux & Utility Image Enhancements
 - [ ] **Live Linux Persistent Storage (`--persist-mib`)**

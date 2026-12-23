@@ -8,5 +8,7 @@ pub use wim::{
     FLAG_HEADER_SPANNED, RESHDR_DISK_SIZE, RESHDR_FLAG_METADATA, ResHdrShort, WIM_HEADER_SIZE,
     WIM_MAGIC, WimHeader, WimLookupEntry, WimSplitResult, split_wim, swm_part_filename,
 };
-pub use wim_extract::extract_file_from_wim;
-pub use xp::{patch_txtsetup_sif, stage_windows_xp_usb_boot};
+pub use wim_extract::{
+    WimCompression, extract_file_from_wim, lzms_decompress_chunk, xpress_decompress_chunk,
+};
+pub use xp::{generate_migrate_inf, patch_txtsetup_sif, stage_windows_xp_usb_boot};

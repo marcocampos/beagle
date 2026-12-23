@@ -8,9 +8,10 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
   - **Device discovery & safety guardrails** (`macOS` via `diskutil -plist` + `/dev/rdiskN` + `F_NOCACHE`; `Linux` via `/sys/block` + `/proc/mounts` + `umount2`/`BLKRRPART`/`BLKFLSBUF`; plus `MockBackend` for safe testing).
   - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
-  - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 formatting (`fatfs` over a 32 KiB cluster-aligned LRU / 4 MiB burst write-back cache), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, `install2.swm`, …) and LZX extraction (`bootmgfw.efi` for Windows 7 UEFI), Windows XP `$WIN_NT$.~BT` staging, optional Windows 11 `autounattend.xml` bypass generation, and post-extraction FAT32 read-back SHA-256 verification.
+  - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB UEFI ESP** dual-partition mode (with Beagle's 9 KiB `#![no_std]` pure-Rust UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …) and XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
 - **`crates/beagle-cli`** — Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, and `--json` / NDJSON output.
 - **`crates/beagle-ffi`** — C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding in future cross-platform GUIs (Swift, Qt/C++, Electron, Flutter, or Tauri).
+- **`uefi-exfat`** — Standalone `#![no_std]` pure-Rust `x86_64-unknown-uefi` read-only exFAT `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` driver & chainloader embedded into `beagle-core` (zero third-party blobs).
 
 ## Usage
 
@@ -32,8 +33,11 @@ sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --eject
 # Flash Windows 7/10/11 for pure UEFI (GPT + FAT32 + auto WIM split + SHA-256 verify)
 sudo ./target/release/beagle flash Win11_25H2.iso /dev/disk4
 
-# Flash Windows 11 with Rufus-style autounattend.xml bypasses (TPM/SecureBoot/RAM,
-# Microsoft Account, OOBE privacy, BitLocker) and a pre-created local admin account
+# Flash Windows 11 onto exFAT + 2 MiB UEFI ESP dual-partition layout (no WIM splitting;
+# supports unmodified >4 GiB install.wim / .esd files via Beagle's pure-Rust UEFI exFAT driver)
+sudo ./target/release/beagle flash --fs exfat --win-defaults --win-local-user marco Win11_25H2.iso /dev/disk4
+
+# Flash Windows 11 with Rufus-style autounattend.xml bypasses on FAT32
 sudo ./target/release/beagle flash --win-defaults --win-local-user marco Win11_25H2.iso /dev/disk4
 
 # Or enable individual Windows 11 bypasses (and skip verification with --no-verify if desired)

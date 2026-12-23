@@ -1,13 +1,17 @@
 use super::verify::{
-    ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_fat32_files,
+    ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_exfat_files, verify_fat32_files,
 };
 use super::{FlashMode, FlashOptions, FlashReport, TargetSystem};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::inspect::FAT32_MAX_FILE_SIZE;
-use crate::image::{ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive};
-use crate::partition::fat32::{create_fat_file, ensure_dir_all, format_and_open_fat32};
+use crate::image::{ArchiveEntry, ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive};
+use crate::partition::exfat::ExFatBuilder;
+use crate::partition::fat32::{
+    create_fat_file, ensure_dir_all, format_and_open_fat32, format_and_populate_uefi_esp,
+};
 use crate::partition::{
-    BiosBootTarget, PartitionScheme, create_single_partition, install_fat32_bios_vbr,
+    BiosBootTarget, IsoFilesystem, PartitionScheme, UEFI_EXFAT_BOOTX64_EFI,
+    create_dual_exfat_uefi_partitions, create_single_partition, install_fat32_bios_vbr,
 };
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::windows::{extract_file_from_wim, split_wim, stage_windows_xp_usb_boot};
@@ -97,6 +101,49 @@ pub fn flash_iso(
     } else {
         BiosBootTarget::None
     };
+
+    let has_non_splittable_oversize = entries.iter().any(|e| {
+        e.kind == ArchiveEntryKind::File
+            && e.size > FAT32_MAX_FILE_SIZE
+            && !e.path.to_ascii_lowercase().ends_with(".wim")
+    });
+
+    let effective_fs = match options.iso_filesystem {
+        IsoFilesystem::Exfat => IsoFilesystem::Exfat,
+        IsoFilesystem::Fat32 => IsoFilesystem::Fat32,
+        IsoFilesystem::Auto => {
+            if has_non_splittable_oversize {
+                progress.on_event(ProgressEvent::Warning {
+                    message: "ISO contains a >4 GiB non-WIM file (e.g. .esd); automatically using exFAT + UEFI ESP dual-partition mode".into(),
+                });
+                IsoFilesystem::Exfat
+            } else {
+                IsoFilesystem::Fat32
+            }
+        }
+    };
+
+    if effective_fs == IsoFilesystem::Exfat {
+        if options.target_system == TargetSystem::Bios || image.kind == ImageKind::WindowsXpIso {
+            return Err(BeagleError::FilesystemError(
+                "exFAT + UEFI ESP mode targets UEFI systems; use --fs fat32 for Legacy BIOS / Windows XP".into(),
+            ));
+        }
+        return flash_iso_exfat(
+            backend,
+            device,
+            image,
+            &archive,
+            &entries,
+            &volume_label,
+            total_file_bytes,
+            total_files,
+            effective_scheme,
+            options,
+            progress,
+            cancel,
+        );
+    }
 
     let mut handle = backend.open_rw(device)?;
 
@@ -386,7 +433,7 @@ pub fn flash_iso(
     // boot-phase files so `SETUPLDR.BIN` boots XP Setup cleanly from USB-HDD.
     if bios_boot_target == BiosBootTarget::WindowsNtldr {
         let (staged_bytes, staged_expected) =
-            stage_windows_xp_usb_boot(&archive, &entries, &fs, cancel)?;
+            stage_windows_xp_usb_boot(&archive, &entries, &layout, &fs, cancel)?;
         bytes_written += staged_bytes;
         if options.verify {
             // Deduplicate by lowercase path in case root files were overwritten (e.g. TXTSETUP.SIF)
@@ -443,10 +490,237 @@ pub fn flash_iso(
         image: image.clone(),
         effective_mode: FlashMode::Iso,
         partition_scheme: Some(effective_scheme),
+        filesystem: Some(IsoFilesystem::Fat32),
         bios_boot_target,
         bytes_written,
         files_extracted: Some(files_done),
         wim_parts_created,
+        sha256: None,
+        verified,
+        elapsed_ms: 0,
+    })
+}
+
+/// Flashes an ISO onto a Rufus-style dual-partition layout:
+/// - Partition 1: exFAT data partition containing the unmodified ISO tree (including `>4 GiB`
+///   `install.wim` / `install.esd` without splitting!)
+/// - Partition 2: trailing 2 MiB FAT12 EFI System Partition containing `\EFI\BOOT\BOOTX64.EFI`
+///   (Beagle's pure-Rust UEFI exFAT driver & chainloader, or a custom override via `uefi_esp_efi_override`).
+#[allow(clippy::too_many_arguments)]
+fn flash_iso_exfat(
+    backend: &dyn DeviceBackend,
+    device: &BlockDevice,
+    image: &ImageInfo,
+    archive: &IsoArchive,
+    entries: &[ArchiveEntry],
+    volume_label: &str,
+    total_file_bytes: u64,
+    total_files: usize,
+    effective_scheme: PartitionScheme,
+    options: &FlashOptions,
+    progress: &dyn ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<FlashReport> {
+    let custom_efi: Option<Vec<u8>> = if let Some(ref path) = options.uefi_esp_efi_override {
+        Some(std::fs::read(path)?)
+    } else {
+        None
+    };
+    let esp_efi_bytes: &[u8] = custom_efi.as_deref().unwrap_or(UEFI_EXFAT_BOOTX64_EFI);
+
+    let mut handle = backend.open_rw(device)?;
+
+    // 1. Write dual partition table (Partition 1 = exFAT data, Partition 2 = 2 MiB UEFI ESP)
+    cancel.check()?;
+    progress.on_event(ProgressEvent::StageChanged {
+        stage: FlashStage::Partitioning,
+        message: format!(
+            "Creating {:?} dual-partition table (exFAT + 2 MiB UEFI ESP) on {}",
+            effective_scheme,
+            device.device_path.display()
+        ),
+    });
+    let dual = create_dual_exfat_uefi_partitions(&mut *handle, effective_scheme, volume_label)?;
+
+    // 2. Initialize streaming pure-Rust exFAT volume on Partition 1
+    cancel.check()?;
+    progress.on_event(ProgressEvent::StageChanged {
+        stage: FlashStage::Formatting,
+        message: format!("Formatting exFAT volume '{volume_label}'"),
+    });
+    let mut exfat = ExFatBuilder::create(&mut *handle, &dual.data, volume_label)?;
+
+    // 3. Extract all directories & files directly (no WIM splitting required!)
+    progress.on_event(ProgressEvent::StageChanged {
+        stage: FlashStage::Extracting,
+        message: format!("Extracting {total_files} files from ISO to exFAT"),
+    });
+
+    for entry in entries.iter().filter(|e| e.kind == ArchiveEntryKind::Directory) {
+        cancel.check()?;
+        exfat.ensure_dir_all(&entry.path)?;
+    }
+
+    let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+    let mut bytes_written: u64 = 0;
+    let mut files_done: usize = 0;
+    let mut expected_files: Vec<ExpectedFatFile> = Vec::with_capacity(total_files + 4);
+    let extract_start = Instant::now();
+    let mut last_report = Instant::now();
+
+    for entry in entries.iter().filter(|e| e.kind == ArchiveEntryKind::File) {
+        cancel.check()?;
+        files_done += 1;
+        progress.on_event(ProgressEvent::FileProgress {
+            path: entry.path.clone(),
+            files_done,
+            files_total: total_files,
+        });
+
+        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, archive.open_entry_reader(&entry.path)?);
+        let mut file_hasher = options.verify.then(Sha256::new);
+
+        let file_written =
+            exfat.write_file_from_reader(&entry.path, &mut reader, &mut copy_buf, |chunk| {
+                cancel.check()?;
+                if let Some(ref mut h) = file_hasher {
+                    h.update(chunk);
+                }
+                bytes_written += chunk.len() as u64;
+                if last_report.elapsed() >= PROGRESS_INTERVAL {
+                    let secs = extract_start.elapsed().as_secs_f64().max(0.001);
+                    progress.on_event(ProgressEvent::BytesProgress {
+                        stage: FlashStage::Extracting,
+                        bytes_done: bytes_written,
+                        bytes_total: Some(total_file_bytes),
+                        bytes_per_sec: bytes_written as f64 / secs,
+                    });
+                    last_report = Instant::now();
+                }
+                Ok(())
+            })?;
+
+        if let Some(h) = file_hasher {
+            expected_files.push(ExpectedFatFile {
+                path: entry.path.clone(),
+                size: file_written,
+                check: ExpectedFileCheck::FullSha256(format_sha256_hex(&h.finalize())),
+            });
+        }
+    }
+
+    let secs = extract_start.elapsed().as_secs_f64().max(0.001);
+    progress.on_event(ProgressEvent::BytesProgress {
+        stage: FlashStage::Extracting,
+        bytes_done: bytes_written,
+        bytes_total: Some(total_file_bytes.max(bytes_written)),
+        bytes_per_sec: bytes_written as f64 / secs,
+    });
+
+    // Windows 7 x64 UEFI compatibility fix: extract authentic bootmgfw.efi if missing
+    let has_efi_bootx64 = entries
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootx64.efi"));
+    if !has_efi_bootx64 && image.kind == ImageKind::WindowsIso {
+        for &wim_path in &["sources/install.wim", "sources/boot.wim", "sources/install.esd"] {
+            if entries.iter().any(|e| e.path.eq_ignore_ascii_case(wim_path))
+                && let Ok(efi_bytes) = archive.open_entry_reader(wim_path).and_then(|mut r| {
+                    extract_file_from_wim(&mut r, 1, "Windows/Boot/EFI/bootmgfw.efi")
+                })
+                && is_valid_uefi_app_pe(&efi_bytes)
+            {
+                exfat.write_file_bytes("efi/boot/bootx64.efi", &efi_bytes)?;
+                bytes_written += efi_bytes.len() as u64;
+                if options.verify {
+                    expected_files.push(ExpectedFatFile {
+                        path: "efi/boot/bootx64.efi".into(),
+                        size: efi_bytes.len() as u64,
+                        check: ExpectedFileCheck::FullSha256(format_sha256_hex(&Sha256::digest(
+                            &efi_bytes,
+                        ))),
+                    });
+                }
+                progress.on_event(ProgressEvent::Warning {
+                    message: format!(
+                        "Extracted authentic Windows UEFI bootloader efi/boot/bootx64.efi ({} bytes) from {wim_path}",
+                        efi_bytes.len()
+                    ),
+                });
+                break;
+            }
+        }
+    }
+
+    // Windows 10/11 unattended & OOBE bypasses (`autounattend.xml`)
+    if image.kind == ImageKind::WindowsIso && options.windows_unattend.is_enabled() {
+        let arch = if entries
+            .iter()
+            .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootaa64.efi"))
+        {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        if let Some(xml) = options.windows_unattend.generate_xml(arch)? {
+            let xml_bytes = xml.as_bytes();
+            exfat.write_file_bytes("autounattend.xml", xml_bytes)?;
+            bytes_written += xml_bytes.len() as u64;
+            if options.verify {
+                expected_files.push(ExpectedFatFile {
+                    path: "autounattend.xml".into(),
+                    size: xml_bytes.len() as u64,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&Sha256::digest(
+                        xml_bytes,
+                    ))),
+                });
+            }
+            progress.on_event(ProgressEvent::Warning {
+                message: format!(
+                    "Generated autounattend.xml ({arch}, {} bytes) at exFAT volume root",
+                    xml_bytes.len()
+                ),
+            });
+        }
+    }
+
+    // 4. Finalize exFAT metadata (directories, Allocation Bitmap, Up-Case Table, FAT, Boot Regions)
+    progress.on_event(ProgressEvent::StageChanged {
+        stage: FlashStage::Flushing,
+        message: "Finalizing exFAT volume".into(),
+    });
+    exfat.finish()?;
+
+    // 5. Format Partition 2 (2 MiB FAT12 UEFI ESP) and install UEFI exFAT chainloader
+    progress.on_event(ProgressEvent::StageChanged {
+        stage: FlashStage::InstallingBootloader,
+        message: format!(
+            "Installing UEFI exFAT chainloader ({} bytes) onto 2 MiB EFI System Partition",
+            esp_efi_bytes.len()
+        ),
+    });
+    format_and_populate_uefi_esp(&mut *handle, &dual.esp, esp_efi_bytes)?;
+
+    handle.sync_all_data()?;
+    drop(handle);
+
+    // 6. Optional full read-back SHA-256 verification of every file on exFAT
+    let verified = if options.verify {
+        verify_exfat_files(backend, device, &dual.data, &expected_files, progress, cancel)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(FlashReport {
+        device: device.clone(),
+        image: image.clone(),
+        effective_mode: FlashMode::Iso,
+        partition_scheme: Some(effective_scheme),
+        filesystem: Some(IsoFilesystem::Exfat),
+        bios_boot_target: BiosBootTarget::None,
+        bytes_written,
+        files_extracted: Some(files_done),
+        wim_parts_created: None,
         sha256: None,
         verified,
         elapsed_ms: 0,

@@ -4,12 +4,12 @@ pub mod verify;
 
 use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
 use crate::image::{ImageInfo, RecommendedFlashMode, inspect_image};
-use crate::partition::{BiosBootTarget, PartitionScheme};
+use crate::partition::{BiosBootTarget, IsoFilesystem, PartitionScheme};
 use crate::windows::WindowsUnattendOptions;
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// How an image should be written to the target USB device.
@@ -52,6 +52,13 @@ pub struct FlashOptions {
     pub safety: DeviceSafetyPolicy,
     /// Max part size in bytes when splitting WIM files (defaults to 3,800 MiB, safely under FAT32's 4 GiB - 1 limit).
     pub wim_split_bytes: u64,
+    /// Target filesystem in `Iso` mode (`Auto`, `Fat32`, or `Exfat` with trailing 2 MiB UEFI ESP).
+    #[serde(default)]
+    pub iso_filesystem: IsoFilesystem,
+    /// Optional custom `BOOTX64.EFI` path to install onto the UEFI ESP in `Exfat` mode
+    /// (defaults to Beagle's embedded pure-Rust UEFI exFAT chainloader).
+    #[serde(default)]
+    pub uefi_esp_efi_override: Option<PathBuf>,
     /// Optional Windows 10/11 unattended installation & bypass options (`autounattend.xml`).
     #[serde(default)]
     pub windows_unattend: WindowsUnattendOptions,
@@ -68,6 +75,8 @@ impl Default for FlashOptions {
             eject: false,
             safety: DeviceSafetyPolicy::strict(),
             wim_split_bytes: 3_800 * 1024 * 1024,
+            iso_filesystem: IsoFilesystem::Auto,
+            uefi_esp_efi_override: None,
             windows_unattend: WindowsUnattendOptions::default(),
         }
     }
@@ -80,6 +89,7 @@ pub struct FlashReport {
     pub image: ImageInfo,
     pub effective_mode: FlashMode,
     pub partition_scheme: Option<PartitionScheme>,
+    pub filesystem: Option<IsoFilesystem>,
     pub bios_boot_target: BiosBootTarget,
     pub bytes_written: u64,
     pub files_extracted: Option<usize>,

@@ -26,12 +26,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-unknown-uefi
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Clippy (all targets, deny warnings)
+      - name: Clippy (workspace, all targets, deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy & build pure-Rust UEFI exFAT chainloader
+        run: |
+          cargo clippy --manifest-path uefi-exfat/Cargo.toml --target x86_64-unknown-uefi -- -D warnings
+          cargo build --manifest-path uefi-exfat/Cargo.toml --target x86_64-unknown-uefi --release
 
       - name: Run workspace unit and integration tests
         run: cargo test --workspace

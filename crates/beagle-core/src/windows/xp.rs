@@ -1,5 +1,6 @@
 use crate::flash::verify::{ExpectedFatFile, ExpectedFileCheck, format_sha256_hex};
 use crate::image::{ArchiveEntry, ArchiveEntryKind, IsoArchive};
+use crate::partition::PartitionLayout;
 use crate::partition::fat32::create_fat_file;
 use crate::progress::CancelToken;
 use crate::Result;
@@ -8,14 +9,20 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, Write};
 
 /// Stages Windows XP / Server 2003 Legacy BIOS USB boot files (`NTLDR`, `NTDETECT.COM`,
-/// `BOOTFONT.BIN`, `TXTSETUP.SIF`, and `\$WIN_NT$.~BT\`) onto the target FAT32 volume.
+/// `BOOTFONT.BIN`, hardened `TXTSETUP.SIF`, `\$WIN_NT$.~BT\migrate.inf`, and `\$WIN_NT$.~BT\`)
+/// onto the target FAT32 volume.
 ///
 /// When `SETUPLDR.BIN` (chainloaded as `NTLDR`) boots from a USB hard disk (drive `0x80`)
 /// instead of an El Torito CD-ROM, it loads text-mode boot files from `\$WIN_NT$.~BT\`.
+/// Writing `migrate.inf` pins the USB partition to drive letter `U:` so the internal HDD
+/// keeps `C:`, and adding USB host-controller / storage drivers to `[BootBusExtenders.Load]`
+/// prevents `STOP 0x7B` (`INACCESSIBLE_BOOT_DEVICE`) on USB-HDD boot.
+///
 /// Returns `(extra_bytes_written, staged_file_digests)`.
 pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
     archive: &IsoArchive,
     entries: &[ArchiveEntry],
+    layout: &PartitionLayout,
     fs: &FileSystem<T>,
     cancel: &CancelToken,
 ) -> Result<(u64, Vec<ExpectedFatFile>)> {
@@ -68,6 +75,24 @@ pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
                 check: ExpectedFileCheck::FullSha256(hash.clone()),
             });
         }
+    }
+
+    // 2.5 Write `$WIN_NT$.~BT/migrate.inf` pinning the USB partition's MBR signature + offset
+    //     to drive letter `U:` so Windows XP installs onto the internal hard drive as `C:`.
+    if let Some(disk_sig) = layout.mbr_disk_signature {
+        cancel.check()?;
+        let migrate = generate_migrate_inf(disk_sig, layout.byte_offset, 'U');
+        let migrate_bytes = migrate.as_bytes();
+        let hash = format_sha256_hex(&Sha256::digest(migrate_bytes));
+        let mut out = create_fat_file(fs, "$WIN_NT$.~BT/migrate.inf")?;
+        out.write_all(migrate_bytes)?;
+        out.flush()?;
+        bytes_written += migrate_bytes.len() as u64;
+        verified_files.push(ExpectedFatFile {
+            path: "$WIN_NT$.~BT/migrate.inf".to_string(),
+            size: migrate_bytes.len() as u64,
+            check: ExpectedFileCheck::FullSha256(hash),
+        });
     }
 
     // 3. Stage text-mode boot files from `I386/` into `$WIN_NT$.~BT/`
@@ -162,45 +187,159 @@ fn is_xp_boot_phase_file(lower_name: &str) -> bool {
         || lower_name.ends_with(".fon")
 }
 
-/// Ensures `[SetupData]` in `TXTSETUP.SIF` specifies `BootPath = \$WIN_NT$.~BT\`
-/// and `SetupSourcePath = "\"` for USB-HDD booting.
+/// Generates a Windows XP `migrate.inf` mapping the USB partition's 12-byte MBR MountedDevices
+/// key (`disk_signature[0..4] || partition_byte_offset_le[0..8]`) to `drive_letter` (e.g. `'U'`),
+/// preventing Windows XP Setup from claiming `C:` for the USB installation drive.
+pub fn generate_migrate_inf(
+    mbr_disk_signature: [u8; 4],
+    partition_byte_offset: u64,
+    drive_letter: char,
+) -> String {
+    let letter = drive_letter.to_ascii_uppercase();
+    let mut key = [0u8; 12];
+    key[0..4].copy_from_slice(&mbr_disk_signature);
+    key[4..12].copy_from_slice(&partition_byte_offset.to_le_bytes());
+
+    let hex_bytes = key
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    format!(
+        "[Version]\r\n\
+         Signature = \"$Windows NT$\"\r\n\
+         \r\n\
+         [Addreg]\r\n\
+         HKLM,\"SYSTEM\\MountedDevices\",\"\\DosDevices\\{letter}:\",0x00030001,{hex_bytes}\r\n"
+    )
+}
+
+/// Ensures `[SetupData]` in `TXTSETUP.SIF` specifies `BootPath = \$WIN_NT$.~BT\` and
+/// `SetupSourcePath = "\"` for USB-HDD booting, and adds USB boot-start drivers
+/// (`usbehci`, `usbohci`, `usbuhci`, `usbhub`, `usbstor`) to `[BootBusExtenders.Load]`
+/// and `[BootBusExtenders]` to prevent `STOP 0x7B` across diverse USB host controllers.
 pub fn patch_txtsetup_sif(raw: &[u8]) -> Vec<u8> {
+    const USB_BOOT_LOAD_ENTRIES: &[(&str, &str)] = &[
+        ("usbehci", "usbehci = usbehci.sys"),
+        ("usbohci", "usbohci = usbohci.sys"),
+        ("usbuhci", "usbuhci = usbuhci.sys"),
+        ("usbhub", "usbhub = usbhub.sys"),
+        ("usbstor", "usbstor = usbstor.sys"),
+    ];
+    const USB_BOOT_DESC_ENTRIES: &[(&str, &str)] = &[
+        ("usbehci", "usbehci = \"Enhanced Host Controller\",files.usbehci,usbehci"),
+        ("usbohci", "usbohci = \"Open Host Controller\",files.usbohci,usbohci"),
+        ("usbuhci", "usbuhci = \"Universal Host Controller\",files.usbuhci,usbuhci"),
+        ("usbhub", "usbhub = \"Generic USB Hub Driver\",files.usbhub,usbhub"),
+        ("usbstor", "usbstor = \"USB Storage Class Driver\",files.usbstor,usbstor"),
+    ];
+
     // TXTSETUP.SIF is single-byte Windows-1252 / Latin-1 text with CRLF line endings.
     let text: String = raw.iter().map(|&b| b as char).collect();
-    let mut out = String::with_capacity(text.len() + 128);
-    let mut in_setup_data = false;
+    let mut out = String::with_capacity(text.len() + 512);
+
+    #[derive(PartialEq, Eq)]
+    enum Section {
+        Other,
+        SetupData,
+        BootBusExtendersLoad,
+        BootBusExtenders,
+    }
+
+    let mut section = Section::Other;
     let mut wrote_boot_path = false;
+    let mut seen_load = [false; 5];
+    let mut seen_desc = [false; 5];
+
+    let flush_section = |sec: &Section,
+                         out: &mut String,
+                         wrote_boot_path: &mut bool,
+                         seen_load: &[bool; 5],
+                         seen_desc: &[bool; 5]| {
+        match sec {
+            Section::SetupData => {
+                if !*wrote_boot_path {
+                    out.push_str("BootPath = \\$WIN_NT$.~BT\\\r\n");
+                    *wrote_boot_path = true;
+                }
+            }
+            Section::BootBusExtendersLoad => {
+                for (i, &(_, entry)) in USB_BOOT_LOAD_ENTRIES.iter().enumerate() {
+                    if !seen_load[i] {
+                        out.push_str(entry);
+                        out.push_str("\r\n");
+                    }
+                }
+            }
+            Section::BootBusExtenders => {
+                for (i, &(_, entry)) in USB_BOOT_DESC_ENTRIES.iter().enumerate() {
+                    if !seen_desc[i] {
+                        out.push_str(entry);
+                        out.push_str("\r\n");
+                    }
+                }
+            }
+            Section::Other => {}
+        }
+    };
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_setup_data && !wrote_boot_path {
-                out.push_str("BootPath = \\$WIN_NT$.~BT\\\r\n");
-                wrote_boot_path = true;
-            }
-            in_setup_data = trimmed.eq_ignore_ascii_case("[SetupData]");
+            flush_section(&section, &mut out, &mut wrote_boot_path, &seen_load, &seen_desc);
+            section = if trimmed.eq_ignore_ascii_case("[SetupData]") {
+                Section::SetupData
+            } else if trimmed.eq_ignore_ascii_case("[BootBusExtenders.Load]") {
+                Section::BootBusExtendersLoad
+            } else if trimmed.eq_ignore_ascii_case("[BootBusExtenders]") {
+                Section::BootBusExtenders
+            } else {
+                Section::Other
+            };
             out.push_str(line);
             continue;
         }
 
-        if in_setup_data {
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("bootpath") && lower.contains('=') {
-                out.push_str("BootPath = \\$WIN_NT$.~BT\\\r\n");
-                wrote_boot_path = true;
-                continue;
+        match section {
+            Section::SetupData => {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("bootpath") && lower.contains('=') {
+                    out.push_str("BootPath = \\$WIN_NT$.~BT\\\r\n");
+                    wrote_boot_path = true;
+                    continue;
+                }
+                if lower.starts_with("setupsourcepath") && lower.contains('=') {
+                    out.push_str("SetupSourcePath = \"\\\"\r\n");
+                    continue;
+                }
             }
-            if lower.starts_with("setupsourcepath") && lower.contains('=') {
-                out.push_str("SetupSourcePath = \"\\\"\r\n");
-                continue;
+            Section::BootBusExtendersLoad => {
+                if let Some((key, _)) = trimmed.split_once('=') {
+                    let k = key.trim().to_ascii_lowercase();
+                    for (i, &(name, _)) in USB_BOOT_LOAD_ENTRIES.iter().enumerate() {
+                        if k == name {
+                            seen_load[i] = true;
+                        }
+                    }
+                }
             }
+            Section::BootBusExtenders => {
+                if let Some((key, _)) = trimmed.split_once('=') {
+                    let k = key.trim().to_ascii_lowercase();
+                    for (i, &(name, _)) in USB_BOOT_DESC_ENTRIES.iter().enumerate() {
+                        if k == name {
+                            seen_desc[i] = true;
+                        }
+                    }
+                }
+            }
+            Section::Other => {}
         }
         out.push_str(line);
     }
 
-    if in_setup_data && !wrote_boot_path {
-        out.push_str("BootPath = \\$WIN_NT$.~BT\\\r\n");
-    }
+    flush_section(&section, &mut out, &mut wrote_boot_path, &seen_load, &seen_desc);
 
     out.chars().map(|c| c as u8).collect()
 }

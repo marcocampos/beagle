@@ -608,6 +608,7 @@ fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
         sector_count: last_usable_lba - start_lba + 1,
         byte_offset: start_lba * 512,
         byte_length: (last_usable_lba - start_lba + 1) * 512,
+        mbr_disk_signature: None,
     };
 
     let io = AlignedPartitionIo::new(&mut *handle, &layout);
@@ -829,6 +830,7 @@ fn iso9660_standard_iso_and_mbr_fat32_extraction() {
         sector_count: sectors,
         byte_offset: start_lba * 512,
         byte_length: sectors * 512,
+        mbr_disk_signature: None,
     };
     let mut handle = backend.open_rw(&mock.info).unwrap();
     let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
@@ -1056,6 +1058,7 @@ fn windows_xp_iso_auto_detects_bios_mbr_ntldr_and_stages_root_files() {
         sector_count: sectors,
         byte_offset: start_lba * 512,
         byte_length: sectors * 512,
+        mbr_disk_signature: None,
     };
     let mut handle = backend.open_rw(&mock.info).unwrap();
     let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
@@ -1192,6 +1195,7 @@ fn windows_unattend_xml_generation_validation_and_iso_verification() {
         sector_count: last_usable_lba - start_lba + 1,
         byte_offset: start_lba * 512,
         byte_length: (last_usable_lba - start_lba + 1) * 512,
+        mbr_disk_signature: None,
     };
     let mut handle = backend.open_rw(&mock.info).unwrap();
     let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
@@ -1253,6 +1257,308 @@ fn verify_fat32_files_detects_corrupted_file_byte() {
         &mock.info,
         &layout,
         &expected,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, BeagleError::VerificationFailed { .. }));
+}
+
+#[test]
+fn xpress_huffman_decompresses_literals_matches_and_extended_lengths() {
+    use beagle_core::windows::xpress_decompress_chunk;
+
+    // Build a minimal valid MS-XCA XPRESS-Huffman stream using a 9-bit fixed-length canonical code
+    // for all 512 symbols (every symbol has length 9 -> code == sym!).
+    let mut slot_q = std::collections::VecDeque::new();
+    let mut out = vec![0x99u8; 256]; // 512 nibbles, all = 9 bits
+    slot_q.push_back(out.len());
+    out.extend_from_slice(&[0, 0]);
+    slot_q.push_back(out.len());
+    out.extend_from_slice(&[0, 0]);
+
+    let mut cur_word = 0u16;
+    let mut bits_in_word = 0u32;
+    let mut extra_bits: i32 = 16;
+    let mut active_slot = slot_q.pop_front().unwrap();
+
+    let push_bits = |val: u32,
+                     n: u32,
+                     out: &mut Vec<u8>,
+                     slot_q: &mut std::collections::VecDeque<usize>,
+                     active_slot: &mut usize,
+                     cur_word: &mut u16,
+                     bits_in_word: &mut u32,
+                     extra_bits: &mut i32| {
+        for i in (0..n).rev() {
+            *cur_word = (*cur_word << 1) | (((val >> i) & 1) as u16);
+            *bits_in_word += 1;
+            if *bits_in_word == 16 {
+                out[*active_slot..*active_slot + 2].copy_from_slice(&cur_word.to_le_bytes());
+                *cur_word = 0;
+                *bits_in_word = 0;
+                *active_slot = slot_q.pop_front().unwrap();
+            }
+        }
+        *extra_bits -= n as i32;
+        if *extra_bits < 0 {
+            let s = out.len();
+            out.extend_from_slice(&[0, 0]);
+            slot_q.push_back(s);
+            *extra_bits += 16;
+        }
+    };
+
+    // Encode:
+    // 1. Literals "ABCD"
+    for &b in b"ABCD" {
+        push_bits(
+            b as u32,
+            9,
+            &mut out,
+            &mut slot_q,
+            &mut active_slot,
+            &mut cur_word,
+            &mut bits_in_word,
+            &mut extra_bits,
+        );
+    }
+    // 2. Short overlapping match: offset=4 (off_bits=2, extra=0), len=8 (len_nib=5) -> "ABCDABCD"
+    let sym_short = 256 + (2 << 4) + 5;
+    push_bits(
+        sym_short,
+        9,
+        &mut out,
+        &mut slot_q,
+        &mut active_slot,
+        &mut cur_word,
+        &mut bits_in_word,
+        &mut extra_bits,
+    );
+    push_bits(
+        0,
+        2,
+        &mut out,
+        &mut slot_q,
+        &mut active_slot,
+        &mut cur_word,
+        &mut bits_in_word,
+        &mut extra_bits,
+    );
+    // 3. Extended 1-byte match: offset=1 (off_bits=0), len=20 (len_nib=15, raw byte=2 -> 2+15+3=20)
+    let sym_ext1 = 256 + 15;
+    push_bits(
+        sym_ext1,
+        9,
+        &mut out,
+        &mut slot_q,
+        &mut active_slot,
+        &mut cur_word,
+        &mut bits_in_word,
+        &mut extra_bits,
+    );
+    out.push(2u8); // +15+3 = 20 repeats of 'D'
+    // 4. Extended 2-byte match: offset=4 (off_bits=2, extra=0), len=300 (len_nib=15, raw 255, u16=297 -> 297+3=300)
+    let sym_ext2 = 256 + (2 << 4) + 15;
+    push_bits(
+        sym_ext2,
+        9,
+        &mut out,
+        &mut slot_q,
+        &mut active_slot,
+        &mut cur_word,
+        &mut bits_in_word,
+        &mut extra_bits,
+    );
+    out.push(255u8);
+    out.extend_from_slice(&297u16.to_le_bytes());
+    push_bits(
+        0,
+        2,
+        &mut out,
+        &mut slot_q,
+        &mut active_slot,
+        &mut cur_word,
+        &mut bits_in_word,
+        &mut extra_bits,
+    );
+
+    // Flush final partial word
+    if bits_in_word > 0 {
+        cur_word <<= 16 - bits_in_word;
+        out[active_slot..active_slot + 2].copy_from_slice(&cur_word.to_le_bytes());
+    }
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"ABCDABCDABCD");
+    expected.extend(std::iter::repeat_n(b'D', 20));
+    expected.extend(std::iter::repeat_n(b'D', 300));
+
+    let mut decoded = Vec::new();
+    xpress_decompress_chunk(&out, expected.len(), &mut decoded).unwrap();
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn lzms_decompresses_range_coded_adaptive_huffman_stream() {
+    use beagle_core::windows::lzms_decompress_chunk;
+
+    // Encode a 10-byte literal sequence ("BEAGLELZMS") using exact MS-WIM LZMS encoding:
+    // - Forward range coder: 10 zero bits (all literals) with initial prob 48/64 -> code = 0x0000_0000
+    //   (since code=0 is always < bound, every bit decodes as 0 cleanly!)
+    // - Backwards 16-bit LE bitstream: 10 uniform 8-bit literal symbols (initial adaptive literal
+    //   tree has 256 uniform symbols -> exact 8-bit canonical codes `code == sym`!).
+    let payload = b"BEAGLELZMS";
+    let mut comp = vec![0u8; 8]; // 8 zero bytes for forward range coder (code = 0)
+
+    // Pack the 10 literal bytes MSB-first into 16-bit LE words, then append in reverse word order
+    // so the backwards 16-bit reader reads payload[0], payload[1], ..., payload[9]!
+    let mut words = Vec::new();
+    for pair in payload.chunks(2) {
+        let hi = pair[0] as u16;
+        let lo = if pair.len() > 1 { pair[1] as u16 } else { 0 };
+        words.push((hi << 8) | lo);
+    }
+    for &w in words.iter().rev() {
+        comp.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let mut decoded = Vec::new();
+    lzms_decompress_chunk(&comp, payload.len(), &mut decoded).unwrap();
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn windows_xp_hardening_generates_migrate_inf_and_usb_boot_bus_extenders() {
+    use beagle_core::windows::{generate_migrate_inf, patch_txtsetup_sif};
+
+    // 1. Verify 12-byte MountedDevices binary key in migrate.inf
+    let mig = generate_migrate_inf([0x12, 0x34, 0x56, 0x78], 0x0010_0000, 'u');
+    assert!(mig.contains("Signature = \"$Windows NT$\""));
+    assert!(mig.contains("\"\\DosDevices\\U:\",0x00030001,12,34,56,78,00,00,10,00,00,00,00,00"));
+
+    // 2. Verify TXTSETUP.SIF hardening injects missing USB boot-start entries without duplicating existing ones
+    let orig = b"[SetupData]\r\nSetupSourcePath = \"\\\"\r\n\r\n[BootBusExtenders.Load]\r\npci = pci.sys\r\nusbstor = usbstor.sys\r\n\r\n[BootBusExtenders]\r\npci = \"PCI Bus Driver\",files.pci,pci\r\n";
+    let patched = String::from_utf8(patch_txtsetup_sif(orig)).unwrap();
+    assert!(patched.contains("BootPath = \\$WIN_NT$.~BT\\"));
+    assert!(patched.contains("usbehci = usbehci.sys"));
+    assert!(patched.contains("usbohci = usbohci.sys"));
+    assert!(patched.contains("usbuhci = usbuhci.sys"));
+    assert!(patched.contains("usbhub = usbhub.sys"));
+    // usbstor was already in [BootBusExtenders.Load], so it should appear only once
+    assert_eq!(patched.matches("usbstor = usbstor.sys").count(), 1);
+    assert!(patched.contains("usbstor = \"USB Storage Class Driver\",files.usbstor,usbstor"));
+}
+
+#[test]
+fn exfat_dual_partition_flash_verify_and_corruption_detection() {
+    use beagle_core::IsoFilesystem;
+    use beagle_core::flash::verify::{ExpectedFatFile, ExpectedFileCheck, verify_exfat_files};
+    use beagle_core::partition::exfat::ExFatReader;
+    use beagle_core::partition::{
+        EFI_SYSTEM_PARTITION_GUID, MICROSOFT_BASIC_DATA_GUID, UEFI_EXFAT_BOOTX64_EFI,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let iso_path = dir.path().join("win_exfat_test.iso");
+    let efi_payload = b"MZ_WINDOWS_BOOTMGFW_EXFAT_TEST".to_vec();
+    let boot_wim = build_synthetic_wim(1, 2048);
+    let install_wim = build_synthetic_wim(2, 512 * 1024);
+    let iso_bytes =
+        build_synthetic_windows_udf_iso("WIN11_EXFAT", &efi_payload, &boot_wim, &install_wim);
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    let usb_path = dir.path().join("mock_usb_exfat.bin");
+    let mock = MockDevice::create("usb_exfat", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let mut opts = FlashOptions {
+        mode: FlashMode::Iso,
+        partition_scheme: Some(PartitionScheme::Gpt),
+        iso_filesystem: IsoFilesystem::Exfat,
+        verify: true,
+        ..FlashOptions::default()
+    };
+    opts.windows_unattend = beagle_core::WindowsUnattendOptions::recommended_bypasses();
+
+    let report = FlashEngine::new(&backend)
+        .flash(&iso_path, "usb_exfat", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(report.verified);
+    assert_eq!(report.filesystem, Some(IsoFilesystem::Exfat));
+    assert_eq!(report.wim_parts_created, None);
+
+    // Inspect GPT partition entries (Entry 0 = Basic Data exFAT, Entry 1 = 2 MiB UEFI ESP)
+    let mut raw = File::open(&usb_path).unwrap();
+    raw.seek(SeekFrom::Start(2 * 512)).unwrap();
+    let mut entries = [0u8; 256];
+    raw.read_exact(&mut entries).unwrap();
+
+    assert_eq!(&entries[0..16], &MICROSOFT_BASIC_DATA_GUID.to_bytes_le());
+    assert_eq!(&entries[128..144], &EFI_SYSTEM_PARTITION_GUID.to_bytes_le());
+
+    let data_start = u64::from_le_bytes(entries[32..40].try_into().unwrap());
+    let data_end = u64::from_le_bytes(entries[40..48].try_into().unwrap());
+    let esp_start = u64::from_le_bytes(entries[160..168].try_into().unwrap());
+    let esp_end = u64::from_le_bytes(entries[168..176].try_into().unwrap());
+
+    let data_layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: data_start,
+        sector_count: data_end - data_start + 1,
+        byte_offset: data_start * 512,
+        byte_length: (data_end - data_start + 1) * 512,
+        mbr_disk_signature: None,
+    };
+    let esp_layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: esp_start,
+        sector_count: esp_end - esp_start + 1,
+        byte_offset: esp_start * 512,
+        byte_length: (esp_end - esp_start + 1) * 512,
+        mbr_disk_signature: None,
+    };
+
+    // 1. Read back files from exFAT partition
+    {
+        let mut handle = backend.open_ro(&mock.info).unwrap();
+        let mut exfat = ExFatReader::open(&mut *handle, &data_layout).unwrap();
+        assert_eq!(exfat.read_file_to_vec("efi/boot/bootx64.efi").unwrap(), efi_payload);
+        assert_eq!(exfat.read_file_to_vec("sources/boot.wim").unwrap(), boot_wim);
+        assert_eq!(exfat.read_file_to_vec("sources/install.wim").unwrap(), install_wim);
+        let unattend = String::from_utf8(exfat.read_file_to_vec("autounattend.xml").unwrap()).unwrap();
+        assert!(unattend.contains("BypassTPMCheck"));
+    }
+
+    // 2. Verify trailing 2 MiB FAT12 ESP contains our embedded pure-Rust UEFI exFAT chainloader
+    {
+        let mut handle = backend.open_ro(&mock.info).unwrap();
+        let esp_fs = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &esp_layout), FsOptions::new()).unwrap();
+        let mut got_efi = Vec::new();
+        esp_fs
+            .root_dir()
+            .open_file("EFI/BOOT/BOOTX64.EFI")
+            .unwrap()
+            .read_to_end(&mut got_efi)
+            .unwrap();
+        assert_eq!(got_efi, UEFI_EXFAT_BOOTX64_EFI);
+    }
+
+    // 3. Verify `verify_exfat_files` catches digest mismatch
+    let bad = vec![ExpectedFatFile {
+        path: "sources/boot.wim".into(),
+        size: boot_wim.len() as u64,
+        check: ExpectedFileCheck::FullSha256(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
+        ),
+    }];
+    let err = verify_exfat_files(
+        &backend,
+        &mock.info,
+        &data_layout,
+        &bad,
         &NoopProgress,
         &CancelToken::new(),
     )

@@ -6,13 +6,51 @@ use std::io::{Read, Seek, SeekFrom};
 
 const FLAG_HEADER_COMPRESS_XPRESS: u32 = 0x0002_0000;
 const FLAG_HEADER_COMPRESS_LZX: u32 = 0x0004_0000;
+const FLAG_HEADER_COMPRESS_LZMS: u32 = 0x0008_0000;
 const RESHDR_FLAG_COMPRESSED: u8 = 0x04;
+const RESHDR_FLAG_SOLID: u8 = 0x10;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 
+/// Supported WIM compression codecs for pure-Rust extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WimCompression {
+    None,
+    Xpress,
+    Lzx,
+    Lzms,
+}
+
+impl WimCompression {
+    fn from_header_flags(flags: u32) -> Self {
+        if (flags & FLAG_HEADER_COMPRESS_LZMS) != 0 {
+            Self::Lzms
+        } else if (flags & FLAG_HEADER_COMPRESS_LZX) != 0 {
+            Self::Lzx
+        } else if (flags & FLAG_HEADER_COMPRESS_XPRESS) != 0 {
+            Self::Xpress
+        } else {
+            Self::None
+        }
+    }
+
+    fn from_solid_type(raw: u32) -> Result<Self> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Xpress),
+            2 => Ok(Self::Lzx),
+            3 => Ok(Self::Lzms),
+            other => Err(BeagleError::WimError(format!(
+                "unsupported solid WIM compression type {other}"
+            ))),
+        }
+    }
+}
+
 /// Extracts a single file by path (e.g., `"Windows/Boot/EFI/bootmgfw.efi"`, case-insensitive)
-/// from a WIM image (`image_index` is 1-based, e.g. `1`) in pure Rust.
+/// from a WIM/ESD image (`image_index` is 1-based, e.g. `1`) in pure Rust.
 ///
-/// Supports uncompressed and LZX-compressed (32 KiB chunk) WIM 1.13 archives (Windows Vista/7/8/10/11).
+/// Supports uncompressed, XPRESS (MS-XCA LZ77+Huffman), LZX (32 KiB chunk), and LZMS
+/// (including solid `.esd` resource containers) WIM 1.13 / 1.14 archives.
 pub fn extract_file_from_wim<R: Read + Seek>(
     source: &mut R,
     image_index: usize,
@@ -24,10 +62,12 @@ pub fn extract_file_from_wim<R: Read + Seek>(
     source.read_exact(&mut hdr_buf)?;
     let hdr = WimHeader::parse(&hdr_buf)?;
 
-    let is_lzx = (hdr.flags & FLAG_HEADER_COMPRESS_LZX) != 0;
-    let is_xpress = (hdr.flags & FLAG_HEADER_COMPRESS_XPRESS) != 0;
+    let compression = WimCompression::from_header_flags(hdr.flags);
     let chunk_size = if hdr.compression_size == 0 {
-        32768
+        match compression {
+            WimCompression::Lzms => 128 * 1024,
+            _ => 32 * 1024,
+        }
     } else {
         hdr.compression_size as usize
     };
@@ -43,12 +83,18 @@ pub fn extract_file_from_wim<R: Read + Seek>(
 
     let mut metadata_entries = Vec::new();
     let mut data_entries = Vec::new();
+    let mut solid_containers = Vec::new();
     for chunk in table_buf.as_chunks::<RESHDR_DISK_SIZE>().0 {
         let entry = WimLookupEntry::parse(chunk);
         if (entry.hdr.flags & RESHDR_FLAG_FREE) != 0 {
             continue;
         }
-        if (entry.hdr.flags & RESHDR_FLAG_METADATA) != 0 {
+        let is_solid = (entry.hdr.flags & RESHDR_FLAG_SOLID) != 0;
+        let is_comp = (entry.hdr.flags & RESHDR_FLAG_COMPRESSED) != 0;
+        if is_solid && is_comp && entry.hdr.original_size > 0 {
+            // Solid container block holding multiple packed sub-resources (e.g. ESD LZMS block)
+            solid_containers.push(entry);
+        } else if (entry.hdr.flags & RESHDR_FLAG_METADATA) != 0 {
             metadata_entries.push(entry);
         } else {
             data_entries.push(entry);
@@ -64,7 +110,7 @@ pub fn extract_file_from_wim<R: Read + Seek>(
 
     // 3. Decompress the requested image's metadata resource
     let meta_entry = &metadata_entries[image_index - 1];
-    let meta_bytes = read_wim_resource(source, meta_entry, chunk_size, is_lzx, is_xpress)?;
+    let meta_bytes = read_wim_resource(source, meta_entry, chunk_size, compression, &solid_containers)?;
 
     // 4. Walk WIM DIRENTRY tree to find target_path's 20-byte SHA-1 hash
     let components: Vec<String> = target_path
@@ -93,16 +139,21 @@ pub fn extract_file_from_wim<R: Read + Seek>(
             ))
         })?;
 
-    read_wim_resource(source, file_entry, chunk_size, is_lzx, is_xpress)
+    read_wim_resource(source, file_entry, chunk_size, compression, &solid_containers)
 }
 
 fn read_wim_resource<R: Read + Seek>(
     source: &mut R,
     entry: &WimLookupEntry,
     chunk_size: usize,
-    is_lzx: bool,
-    is_xpress: bool,
+    compression: WimCompression,
+    solid_containers: &[WimLookupEntry],
 ) -> Result<Vec<u8>> {
+    // Solid sub-resource inside an ESD/WIM solid container block
+    if (entry.hdr.flags & RESHDR_FLAG_SOLID) != 0 && (entry.hdr.flags & RESHDR_FLAG_COMPRESSED) == 0 {
+        return read_solid_sub_resource(source, entry, solid_containers);
+    }
+
     let raw_size = entry.hdr.size_in_wim as usize;
     let orig_size = entry.hdr.original_size as usize;
 
@@ -116,11 +167,10 @@ fn read_wim_resource<R: Read + Seek>(
     if orig_size == 0 {
         return Ok(Vec::new());
     }
-    if !is_lzx {
-        let kind = if is_xpress { "XPRESS" } else { "unknown" };
-        return Err(BeagleError::WimError(format!(
-            "WIM resource uses {kind} compression; only LZX/uncompressed extraction is currently supported"
-        )));
+    if compression == WimCompression::None {
+        return Err(BeagleError::WimError(
+            "WIM resource marked compressed but header specifies no compression codec".into(),
+        ));
     }
 
     let num_chunks = orig_size.div_ceil(chunk_size);
@@ -155,13 +205,128 @@ fn read_wim_resource<R: Read + Seek>(
         let comp_chunk = &data[chunk_start..chunk_end];
         chunk_start = chunk_end;
 
-        if comp_chunk.len() == expected_len {
-            out.extend_from_slice(comp_chunk);
-        } else {
-            let chunk_start_out = out.len();
-            lzx_decompress_wim_chunk(comp_chunk, expected_len, &mut out)?;
+        decompress_wim_chunk(compression, comp_chunk, expected_len, &mut out)?;
+    }
+
+    Ok(out)
+}
+
+fn decompress_wim_chunk(
+    compression: WimCompression,
+    comp_chunk: &[u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if comp_chunk.len() == expected_len {
+        out.extend_from_slice(comp_chunk);
+        return Ok(());
+    }
+    let chunk_start_out = out.len();
+    match compression {
+        WimCompression::None => {
+            return Err(BeagleError::WimError(
+                "uncompressed chunk length mismatch".into(),
+            ));
+        }
+        WimCompression::Xpress => {
+            xpress_decompress_chunk(comp_chunk, expected_len, out)?;
+        }
+        WimCompression::Lzx => {
+            lzx_decompress_wim_chunk(comp_chunk, expected_len, out)?;
             lzx_wim_undo_e8(&mut out[chunk_start_out..]);
         }
+        WimCompression::Lzms => {
+            lzms_decompress_chunk(comp_chunk, expected_len, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads a single sub-resource stored inside a solid WIM/ESD container block by decompressing
+/// only the solid chunk(s) overlapping `[sub_offset .. sub_offset + sub_len]`.
+fn read_solid_sub_resource<R: Read + Seek>(
+    source: &mut R,
+    entry: &WimLookupEntry,
+    solid_containers: &[WimLookupEntry],
+) -> Result<Vec<u8>> {
+    // In solid sub-resource entries, `entry.hdr.offset` is the byte offset within the solid
+    // block and `entry.hdr.size_in_wim` is the sub-resource's uncompressed size.
+    let sub_offset = entry.hdr.offset;
+    let sub_len = entry.hdr.size_in_wim;
+    if sub_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Match the solid container covering this sub-resource (in standard ESDs, lookup entries
+    // reference the container via solid offset or the unique covering solid block).
+    let container = solid_containers
+        .iter()
+        .find(|c| sub_offset.saturating_add(sub_len) <= c.hdr.original_size)
+        .ok_or_else(|| {
+            BeagleError::WimError(format!(
+                "no solid WIM container covers sub-resource offset {sub_offset}..{}",
+                sub_offset + sub_len
+            ))
+        })?;
+
+    source.seek(SeekFrom::Start(container.hdr.offset))?;
+    let mut solid_hdr = [0u8; 16];
+    source.read_exact(&mut solid_hdr)?;
+    let solid_uncomp_size = u64::from_le_bytes(solid_hdr[0..8].try_into().unwrap());
+    let solid_chunk_size = u32::from_le_bytes(solid_hdr[8..12].try_into().unwrap()) as usize;
+    let solid_comp = WimCompression::from_solid_type(u32::from_le_bytes(
+        solid_hdr[12..16].try_into().unwrap(),
+    ))?;
+    if solid_chunk_size == 0 || sub_offset.saturating_add(sub_len) > solid_uncomp_size {
+        return Err(BeagleError::WimError("invalid solid WIM block header".into()));
+    }
+
+    let num_chunks = (solid_uncomp_size as usize).div_ceil(solid_chunk_size);
+    let mut chunk_sizes_raw = vec![0u8; num_chunks * 4];
+    source.read_exact(&mut chunk_sizes_raw)?;
+    let chunk_sizes: Vec<usize> = chunk_sizes_raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c) as usize)
+        .collect();
+
+    let first_chunk = (sub_offset as usize) / solid_chunk_size;
+    let last_chunk = ((sub_offset + sub_len - 1) as usize) / solid_chunk_size;
+    let chunks_base_off = container.hdr.offset + 16 + (num_chunks as u64) * 4;
+
+    let mut comp_off: u64 = chunks_base_off;
+    for &sz in &chunk_sizes[..first_chunk] {
+        comp_off += sz as u64;
+    }
+
+    let mut out = Vec::with_capacity(sub_len as usize);
+    let mut chunk_buf = Vec::new();
+    let mut decomp_buf = Vec::new();
+
+    for (ci, &comp_sz) in chunk_sizes
+        .iter()
+        .enumerate()
+        .take(last_chunk + 1)
+        .skip(first_chunk)
+    {
+        let chunk_uncomp_start = (ci as u64) * (solid_chunk_size as u64);
+        let chunk_uncomp_len =
+            (solid_chunk_size as u64).min(solid_uncomp_size - chunk_uncomp_start) as usize;
+
+        chunk_buf.resize(comp_sz, 0);
+        source.seek(SeekFrom::Start(comp_off))?;
+        source.read_exact(&mut chunk_buf)?;
+        comp_off += comp_sz as u64;
+
+        decomp_buf.clear();
+        decompress_wim_chunk(solid_comp, &chunk_buf, chunk_uncomp_len, &mut decomp_buf)?;
+
+        let slice_start = sub_offset.saturating_sub(chunk_uncomp_start) as usize;
+        let slice_end =
+            ((sub_offset + sub_len).min(chunk_uncomp_start + chunk_uncomp_len as u64)
+                - chunk_uncomp_start) as usize;
+        out.extend_from_slice(&decomp_buf[slice_start..slice_end]);
     }
 
     Ok(out)
@@ -615,5 +780,737 @@ fn lzx_wim_undo_e8(chunk: &mut [u8]) {
         } else {
             i += 1;
         }
+    }
+}
+
+// ============================================================================
+// Pure-Rust MS-XCA XPRESS (LZ77 + Huffman) Decompressor
+// ============================================================================
+
+/// Decompresses a single MS-XCA / MS-WIM XPRESS-Huffman chunk into `out`.
+pub fn xpress_decompress_chunk(
+    comp: &[u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if expected_len == 0 {
+        return Ok(());
+    }
+    if comp.len() < 260 {
+        return Err(BeagleError::WimError(
+            "XPRESS Huffman chunk shorter than 256-byte table + 4-byte initial bit buffer".into(),
+        ));
+    }
+
+    // 1. Read 512 4-bit canonical Huffman code lengths from bytes 0..256
+    let mut lengths = [0u8; 512];
+    for i in 0..256 {
+        lengths[2 * i] = comp[i] & 0x0F;
+        lengths[2 * i + 1] = comp[i] >> 4;
+    }
+    let tree = HuffmanTable::build(&lengths, 15)?;
+
+    // 2. Prime MS-XCA 32-bit MSB-first bit buffer from TWO 16-bit LE words
+    let mut pos = 256usize;
+    let w0 = u16::from_le_bytes([comp[pos], comp[pos + 1]]) as u32;
+    let w1 = u16::from_le_bytes([comp[pos + 2], comp[pos + 3]]) as u32;
+    pos += 4;
+    let mut bit_buf: u32 = (w0 << 16) | w1;
+    let mut extra_bits: i32 = 16;
+
+    let start_out = out.len();
+    let target_out = start_out + expected_len;
+
+    let drop_bits = |n: u32, bit_buf: &mut u32, extra_bits: &mut i32, pos: &mut usize| {
+        if n == 0 {
+            return;
+        }
+        *bit_buf = bit_buf.wrapping_shl(n);
+        *extra_bits -= n as i32;
+        if *extra_bits < 0 {
+            let w = if *pos + 1 < comp.len() {
+                let v = u16::from_le_bytes([comp[*pos], comp[*pos + 1]]) as u32;
+                *pos += 2;
+                v
+            } else if *pos < comp.len() {
+                let v = comp[*pos] as u32;
+                *pos += 1;
+                v
+            } else {
+                0
+            };
+            *bit_buf |= w << ((-*extra_bits) as u32);
+            *extra_bits += 16;
+        }
+    };
+
+    while out.len() < target_out {
+        // Decode symbol from top 15 bits
+        let peek = (bit_buf >> (32 - tree.max_bits)) as usize;
+        let (sym, code_len) = tree.table[peek];
+        if code_len == 0 {
+            return Err(BeagleError::WimError(
+                "invalid Huffman code in XPRESS chunk".into(),
+            ));
+        }
+        let sym = sym as usize;
+        drop_bits(code_len as u32, &mut bit_buf, &mut extra_bits, &mut pos);
+
+        if sym < 256 {
+            out.push(sym as u8);
+            continue;
+        }
+
+        let s = sym - 256;
+        let mut match_len = s & 0x0F;
+        let off_bits = (s >> 4) as u32;
+
+        if match_len == 15 {
+            if pos >= comp.len() {
+                return Err(BeagleError::WimError(
+                    "unexpected EOF reading XPRESS extended match length".into(),
+                ));
+            }
+            let b = comp[pos] as usize;
+            pos += 1;
+            if b == 255 {
+                if pos + 2 > comp.len() {
+                    return Err(BeagleError::WimError(
+                        "unexpected EOF reading XPRESS u16 match length".into(),
+                    ));
+                }
+                let v = u16::from_le_bytes([comp[pos], comp[pos + 1]]) as usize;
+                pos += 2;
+                if v == 0 {
+                    if pos + 4 > comp.len() {
+                        return Err(BeagleError::WimError(
+                            "unexpected EOF reading XPRESS u32 match length".into(),
+                        ));
+                    }
+                    match_len = u32::from_le_bytes(comp[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4;
+                } else {
+                    match_len = v;
+                }
+            } else {
+                match_len = b + 15;
+            }
+        }
+        match_len += 3;
+
+        let extra_off = if off_bits == 0 {
+            0usize
+        } else {
+            let v = (bit_buf >> (32 - off_bits)) as usize;
+            drop_bits(off_bits, &mut bit_buf, &mut extra_bits, &mut pos);
+            v
+        };
+        let match_offset = (1usize << off_bits) + extra_off;
+
+        let written = out.len() - start_out;
+        if match_offset == 0 || match_offset > written {
+            return Err(BeagleError::WimError(format!(
+                "XPRESS match offset {match_offset} out of bounds ({written})"
+            )));
+        }
+        if out.len() + match_len > target_out {
+            return Err(BeagleError::WimError(
+                "XPRESS match length exceeds expected chunk size".into(),
+            ));
+        }
+
+        for _ in 0..match_len {
+            let b = out[out.len() - match_offset];
+            out.push(b);
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Rust MS-WIM LZMS Decompressor (Range Decoder + Adaptive Huffman + x86)
+// ============================================================================
+
+const LZMS_PROB_BITS: u32 = 6;
+const LZMS_INITIAL_RECENT_BITS: u64 = 0x0000_0000_5555_5555;
+const LZMS_INITIAL_PROB: u32 = 48;
+const LZMS_NUM_RECENT_OFFSETS: usize = 3;
+const LZMS_NUM_LEN_SYMS: usize = 54;
+const LZMS_NUM_DELTA_POWER_SYMS: usize = 8;
+const LZMS_MAX_CODEWORD_LEN: u32 = 15;
+
+const LZMS_LITERAL_REBUILD_FREQ: u32 = 1024;
+const LZMS_LZ_OFFSET_REBUILD_FREQ: u32 = 1024;
+const LZMS_LENGTH_REBUILD_FREQ: u32 = 512;
+const LZMS_DELTA_OFFSET_REBUILD_FREQ: u32 = 1024;
+const LZMS_DELTA_POWER_REBUILD_FREQ: u32 = 512;
+
+/// Extra bits for each of the 54 LZMS length slots (base starts at 1).
+const LZMS_EXTRA_LENGTH_BITS: [u8; LZMS_NUM_LEN_SYMS] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0..25 (len 1..26)
+    1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 30,
+];
+
+fn lzms_build_length_bases() -> [u32; LZMS_NUM_LEN_SYMS] {
+    let mut bases = [0u32; LZMS_NUM_LEN_SYMS];
+    let mut base = 1u32;
+    for i in 0..LZMS_NUM_LEN_SYMS {
+        bases[i] = base;
+        base = base.saturating_add(1u32.checked_shl(LZMS_EXTRA_LENGTH_BITS[i] as u32).unwrap_or(0));
+    }
+    bases
+}
+
+/// Generates LZMS position slot bases & extra bits sufficient to address `max_offset` bytes.
+fn lzms_build_position_tables(max_offset: usize) -> (Vec<u32>, Vec<u8>) {
+    // LZMS position slot extra-bit counts per order:
+    // order 0: 2 slots (0 extra bits), order 1: 2 slots (1), order 2: 3 slots (2),
+    // order 3: 4 slots (3), order 4: 6 slots (4), order 5: 8 slots (5), ...
+    // Generalizing: slots for extra_bits `e`:
+    //   e=0: 2, e=1: 2, then for k>=1: e=2k -> 3*(1<<(k-1)), e=2k+1 -> 4*(1<<(k-1))?
+    // Actually in MS-WIM LZMS, exact counts per extra-bit order follow:
+    //   extra=0 -> 2, extra=1 -> 2, extra=2 -> 3, extra=3 -> 4, extra=4 -> 6, extra=5 -> 8,
+    //   extra=6 -> 12, extra=7 -> 16, extra=8 -> 24, extra=9 -> 32, ...
+    let mut bases = Vec::with_capacity(256);
+    let mut extras = Vec::with_capacity(256);
+    let mut base: u64 = 1;
+    let limit = (max_offset as u64).max(1);
+    let mut extra: u8 = 0;
+
+    while base <= limit && extra <= 30 {
+        let count: usize = match extra {
+            0 => 2,
+            1 => 2,
+            e if e.is_multiple_of(2) => 3usize << ((e - 2) / 2),
+            e => 4usize << ((e - 3) / 2),
+        };
+        let step = 1u64 << extra;
+        for _ in 0..count {
+            bases.push(base as u32);
+            extras.push(extra);
+            base = base.saturating_add(step);
+            if base > limit {
+                break;
+            }
+        }
+        extra += 1;
+    }
+
+    (bases, extras)
+}
+
+#[derive(Clone, Copy)]
+struct LzmsProbEntry {
+    num_recent_zero_bits: u32,
+    recent_bits: u64,
+}
+
+impl Default for LzmsProbEntry {
+    fn default() -> Self {
+        Self {
+            num_recent_zero_bits: LZMS_INITIAL_PROB,
+            recent_bits: LZMS_INITIAL_RECENT_BITS,
+        }
+    }
+}
+
+impl LzmsProbEntry {
+    #[inline]
+    fn prob(&self) -> u32 {
+        self.num_recent_zero_bits.clamp(1, (1 << LZMS_PROB_BITS) - 1)
+    }
+
+    #[inline]
+    fn update(&mut self, bit: u32) {
+        let oldest = (self.recent_bits >> 63) as u32;
+        self.recent_bits = (self.recent_bits << 1) | (bit as u64);
+        if oldest == 0 {
+            self.num_recent_zero_bits -= 1;
+        }
+        if bit == 0 {
+            self.num_recent_zero_bits += 1;
+        }
+    }
+}
+
+struct LzmsRangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> LzmsRangeDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self> {
+        if data.len() < 4 {
+            return Err(BeagleError::WimError(
+                "LZMS chunk too short for range decoder initialization".into(),
+            ));
+        }
+        let w0 = u16::from_le_bytes([data[0], data[1]]) as u32;
+        let w1 = u16::from_le_bytes([data[2], data[3]]) as u32;
+        Ok(Self {
+            data,
+            pos: 4,
+            range: 0xFFFF_FFFF,
+            code: (w0 << 16) | w1,
+        })
+    }
+
+    #[inline]
+    fn normalize(&mut self) {
+        if self.range <= 0xFFFF {
+            self.range <<= 16;
+            let w = if self.pos + 1 < self.data.len() {
+                let v = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]) as u32;
+                self.pos += 2;
+                v
+            } else {
+                0
+            };
+            self.code = (self.code << 16) | w;
+        }
+    }
+
+    #[inline]
+    fn decode_bit(&mut self, prob_entry: &mut LzmsProbEntry) -> u32 {
+        let prob = prob_entry.prob();
+        let bound = (self.range >> LZMS_PROB_BITS) * prob;
+        let bit = if self.code < bound {
+            self.range = bound;
+            0
+        } else {
+            self.range -= bound;
+            self.code -= bound;
+            1
+        };
+        self.normalize();
+        prob_entry.update(bit);
+        bit
+    }
+}
+
+/// Backwards 16-bit LE MSB-first bitstream used for LZMS Huffman symbols and extra bits.
+struct LzmsBackwardsBitReader<'a> {
+    data: &'a [u8],
+    /// Next unread byte index from the end (always even, decrements by 2).
+    end_pos: usize,
+    bit_buf: u64,
+    bits_left: u32,
+}
+
+impl<'a> LzmsBackwardsBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            end_pos: data.len() & !1,
+            bit_buf: 0,
+            bits_left: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_bits(&mut self, n: u32) {
+        while self.bits_left < n {
+            let word = if self.end_pos >= 2 {
+                self.end_pos -= 2;
+                u16::from_le_bytes([self.data[self.end_pos], self.data[self.end_pos + 1]]) as u64
+            } else {
+                0
+            };
+            self.bit_buf = (self.bit_buf << 16) | word;
+            self.bits_left += 16;
+        }
+    }
+
+    #[inline]
+    fn peek_bits(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        self.ensure_bits(n);
+        ((self.bit_buf >> (self.bits_left - n)) & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline]
+    fn drop_bits(&mut self, n: u32) {
+        self.bits_left = self.bits_left.saturating_sub(n);
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let v = self.peek_bits(n);
+        self.drop_bits(n);
+        v
+    }
+}
+
+struct LzmsAdaptiveHuffman {
+    num_syms: usize,
+    rebuild_freq: u32,
+    since_rebuild: u32,
+    freqs: Vec<u32>,
+    tree: HuffmanTable,
+}
+
+impl LzmsAdaptiveHuffman {
+    fn new(num_syms: usize, rebuild_freq: u32) -> Result<Self> {
+        let freqs = vec![1u32; num_syms];
+        let lens = build_length_limited_huffman_lengths(&freqs, LZMS_MAX_CODEWORD_LEN as usize);
+        let tree = HuffmanTable::build(&lens, LZMS_MAX_CODEWORD_LEN)?;
+        Ok(Self {
+            num_syms,
+            rebuild_freq,
+            since_rebuild: 0,
+            freqs,
+            tree,
+        })
+    }
+
+    fn decode(&mut self, bits: &mut LzmsBackwardsBitReader<'_>) -> Result<usize> {
+        let peek = bits.peek_bits(self.tree.max_bits) as usize;
+        let (sym, len) = self.tree.table[peek];
+        if len == 0 {
+            return Err(BeagleError::WimError(
+                "invalid adaptive Huffman code in LZMS chunk".into(),
+            ));
+        }
+        let sym = sym as usize;
+        bits.drop_bits(len as u32);
+
+        if sym >= self.num_syms {
+            return Err(BeagleError::WimError(
+                "LZMS Huffman symbol out of alphabet bounds".into(),
+            ));
+        }
+
+        self.freqs[sym] += 1;
+        self.since_rebuild += 1;
+        if self.since_rebuild >= self.rebuild_freq {
+            let lens =
+                build_length_limited_huffman_lengths(&self.freqs, LZMS_MAX_CODEWORD_LEN as usize);
+            self.tree = HuffmanTable::build(&lens, LZMS_MAX_CODEWORD_LEN)?;
+            for f in &mut self.freqs {
+                *f = (*f >> 1) + 1;
+            }
+            self.since_rebuild = 0;
+        }
+
+        Ok(sym)
+    }
+}
+
+/// Builds canonical Huffman code lengths (capped to `max_len`) from positive symbol frequencies.
+fn build_length_limited_huffman_lengths(freqs: &[u32], max_len: usize) -> Vec<u8> {
+    let n = freqs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1];
+    }
+
+    // Standard min-heap Huffman tree construction
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    // Nodes: 0..n are leaves; n.. are internal nodes with (left, right) children.
+    let mut children: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(n);
+    for (sym, &f) in freqs.iter().enumerate() {
+        heap.push(Reverse((f.max(1) as u64, sym)));
+    }
+
+    while heap.len() > 1 {
+        let Reverse((w1, i1)) = heap.pop().unwrap();
+        let Reverse((w2, i2)) = heap.pop().unwrap();
+        let parent = n + children.len();
+        children.push((i1, i2));
+        heap.push(Reverse((w1 + w2, parent)));
+    }
+
+    let root = heap.pop().unwrap().0.1;
+    let mut depths = vec![0usize; n];
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, d)) = stack.pop() {
+        if node < n {
+            depths[node] = d.max(1);
+        } else {
+            let (l, r) = children[node - n];
+            stack.push((l, d + 1));
+            stack.push((r, d + 1));
+        }
+    }
+
+    // Enforce `max_len` via Kraft-sum redistribution (matches wimlib / deflate length limiting)
+    let mut bl_count = vec![0i32; max_len + 1];
+    let mut overflow = 0i32;
+    for &d in &depths {
+        if d > max_len {
+            bl_count[max_len] += 1;
+            overflow += 1;
+        } else {
+            bl_count[d] += 1;
+        }
+    }
+
+    if overflow > 0 {
+        // Compute Kraft excess in units of 2^(-max_len)
+        let mut kraft: i64 = 0;
+        for (bits, &cnt) in bl_count.iter().enumerate().skip(1) {
+            kraft += (cnt as i64) << (max_len - bits);
+        }
+        let target: i64 = 1i64 << max_len;
+        while kraft > target {
+            // Pull a code from the longest length < max_len down by 1 bit to reduce Kraft sum
+            let mut bits = max_len - 1;
+            while bits > 0 && bl_count[bits] == 0 {
+                bits -= 1;
+            }
+            if bits == 0 {
+                break;
+            }
+            bl_count[bits] -= 1;
+            bl_count[bits + 1] += 2;
+            bl_count[max_len] -= 1;
+            // Recompute exact Kraft sum
+            kraft = 0;
+            for (b, &cnt) in bl_count.iter().enumerate().skip(1) {
+                kraft += (cnt as i64) << (max_len - b);
+            }
+        }
+
+        // Reassign lengths sorted by descending frequency (higher freq -> shorter length)
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| freqs[b].cmp(&freqs[a]).then_with(|| a.cmp(&b)));
+        let mut out = vec![0u8; n];
+        let mut idx = 0usize;
+        for (bits, &cnt) in bl_count.iter().enumerate().skip(1) {
+            for _ in 0..cnt {
+                if idx < n {
+                    out[order[idx]] = bits as u8;
+                    idx += 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    depths.into_iter().map(|d| d as u8).collect()
+}
+
+/// Decompresses a single MS-WIM LZMS chunk into `out` (including x86 E8/E9 post-filtering).
+pub fn lzms_decompress_chunk(
+    comp: &[u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if expected_len == 0 {
+        return Ok(());
+    }
+
+    let mut rd = LzmsRangeDecoder::new(comp)?;
+    let mut bits = LzmsBackwardsBitReader::new(comp);
+
+    let len_bases = lzms_build_length_bases();
+    let (pos_bases, pos_extras) = lzms_build_position_tables(expected_len);
+    let num_pos_slots = pos_bases.len();
+
+    let mut lit_dec = LzmsAdaptiveHuffman::new(256, LZMS_LITERAL_REBUILD_FREQ)?;
+    let mut lz_off_dec = LzmsAdaptiveHuffman::new(num_pos_slots, LZMS_LZ_OFFSET_REBUILD_FREQ)?;
+    let mut len_dec = LzmsAdaptiveHuffman::new(LZMS_NUM_LEN_SYMS, LZMS_LENGTH_REBUILD_FREQ)?;
+    let mut delta_off_dec =
+        LzmsAdaptiveHuffman::new(num_pos_slots, LZMS_DELTA_OFFSET_REBUILD_FREQ)?;
+    let mut delta_pow_dec =
+        LzmsAdaptiveHuffman::new(LZMS_NUM_DELTA_POWER_SYMS, LZMS_DELTA_POWER_REBUILD_FREQ)?;
+
+    let mut main_probs = [LzmsProbEntry::default(); 16];
+    let mut match_probs = [LzmsProbEntry::default(); 32];
+    let mut lz_probs = [LzmsProbEntry::default(); 64];
+    let mut lz_repeat_probs = [[LzmsProbEntry::default(); 64]; LZMS_NUM_RECENT_OFFSETS - 1];
+    let mut delta_probs = [LzmsProbEntry::default(); 64];
+    let mut delta_repeat_probs = [[LzmsProbEntry::default(); 64]; LZMS_NUM_RECENT_OFFSETS - 1];
+
+    let mut main_state: usize = 0;
+    let mut match_state: usize = 0;
+    let mut lz_state: usize = 0;
+    let mut lz_repeat_state: usize = 0;
+    let mut delta_state: usize = 0;
+    let mut delta_repeat_state: usize = 0;
+
+    let mut recent_lz: [usize; LZMS_NUM_RECENT_OFFSETS] = [1, 2, 3];
+    let mut recent_delta: [(u32, usize); LZMS_NUM_RECENT_OFFSETS] = [(0, 1), (0, 2), (0, 3)];
+
+    let start_out = out.len();
+    let target_out = start_out + expected_len;
+
+    while out.len() < target_out {
+        let is_match = rd.decode_bit(&mut main_probs[main_state]);
+        main_state = ((main_state << 1) | (is_match as usize)) & 0x0F;
+
+        if is_match == 0 {
+            let lit = lit_dec.decode(&mut bits)? as u8;
+            out.push(lit);
+            continue;
+        }
+
+        let is_delta = rd.decode_bit(&mut match_probs[match_state]);
+        match_state = ((match_state << 1) | (is_delta as usize)) & 0x1F;
+
+        if is_delta == 0 {
+            // Standard LZ77 match
+            let is_repeat = rd.decode_bit(&mut lz_probs[lz_state]);
+            lz_state = ((lz_state << 1) | (is_repeat as usize)) & 0x3F;
+
+            let offset = if is_repeat == 0 {
+                let slot = lz_off_dec.decode(&mut bits)?;
+                let extra = bits.read_bits(pos_extras[slot] as u32) as usize;
+                let off = pos_bases[slot] as usize + extra;
+                // Push into LRU queue (deferred rotation on next non-repeat handled via prev)
+                recent_lz[2] = recent_lz[1];
+                recent_lz[1] = recent_lz[0];
+                recent_lz[0] = off;
+                off
+            } else {
+                let b0 = rd.decode_bit(&mut lz_repeat_probs[0][lz_repeat_state]);
+                let idx = if b0 == 0 {
+                    0
+                } else {
+                    let b1 = rd.decode_bit(&mut lz_repeat_probs[1][lz_repeat_state]);
+                    if b1 == 0 { 1 } else { 2 }
+                };
+                lz_repeat_state = ((lz_repeat_state << 1) | (b0 as usize)) & 0x3F;
+                let off = recent_lz[idx];
+                if idx == 1 {
+                    recent_lz.swap(0, 1);
+                } else if idx == 2 {
+                    recent_lz[2] = recent_lz[1];
+                    recent_lz[1] = recent_lz[0];
+                    recent_lz[0] = off;
+                }
+                off
+            };
+
+            let len_slot = len_dec.decode(&mut bits)?;
+            let match_len = len_bases[len_slot] as usize
+                + bits.read_bits(LZMS_EXTRA_LENGTH_BITS[len_slot] as u32) as usize;
+
+            let written = out.len() - start_out;
+            if offset == 0 || offset > written {
+                return Err(BeagleError::WimError(format!(
+                    "LZMS match offset {offset} out of bounds ({written})"
+                )));
+            }
+            if out.len() + match_len > target_out {
+                return Err(BeagleError::WimError(
+                    "LZMS match length exceeds chunk size".into(),
+                ));
+            }
+            for _ in 0..match_len {
+                let b = out[out.len() - offset];
+                out.push(b);
+            }
+        } else {
+            // Delta match: out[i] = out[i - span] + out[i - raw_offset] - out[i - raw_offset - span]
+            let is_repeat = rd.decode_bit(&mut delta_probs[delta_state]);
+            delta_state = ((delta_state << 1) | (is_repeat as usize)) & 0x3F;
+
+            let (power, raw_offset) = if is_repeat == 0 {
+                let power = delta_pow_dec.decode(&mut bits)? as u32;
+                let slot = delta_off_dec.decode(&mut bits)?;
+                let extra = bits.read_bits(pos_extras[slot] as u32) as usize;
+                let raw_off = pos_bases[slot] as usize + extra;
+                recent_delta[2] = recent_delta[1];
+                recent_delta[1] = recent_delta[0];
+                recent_delta[0] = (power, raw_off);
+                (power, raw_off)
+            } else {
+                let b0 = rd.decode_bit(&mut delta_repeat_probs[0][delta_repeat_state]);
+                let idx = if b0 == 0 {
+                    0
+                } else {
+                    let b1 = rd.decode_bit(&mut delta_repeat_probs[1][delta_repeat_state]);
+                    if b1 == 0 { 1 } else { 2 }
+                };
+                delta_repeat_state = ((delta_repeat_state << 1) | (b0 as usize)) & 0x3F;
+                let pair = recent_delta[idx];
+                if idx == 1 {
+                    recent_delta.swap(0, 1);
+                } else if idx == 2 {
+                    recent_delta[2] = recent_delta[1];
+                    recent_delta[1] = recent_delta[0];
+                    recent_delta[0] = pair;
+                }
+                pair
+            };
+
+            let span = 1usize << power;
+            let raw_dist = raw_offset << power;
+            let len_slot = len_dec.decode(&mut bits)?;
+            let match_len = len_bases[len_slot] as usize
+                + bits.read_bits(LZMS_EXTRA_LENGTH_BITS[len_slot] as u32) as usize;
+
+            let written = out.len() - start_out;
+            if raw_dist + span > written {
+                return Err(BeagleError::WimError(format!(
+                    "LZMS delta match offset ({raw_dist} + {span}) out of bounds ({written})"
+                )));
+            }
+            if out.len() + match_len > target_out {
+                return Err(BeagleError::WimError(
+                    "LZMS delta match length exceeds chunk size".into(),
+                ));
+            }
+            for _ in 0..match_len {
+                let cur = out.len();
+                let b = out[cur - span]
+                    .wrapping_add(out[cur - raw_dist])
+                    .wrapping_sub(out[cur - raw_dist - span]);
+                out.push(b);
+            }
+        }
+    }
+
+    lzms_x86_undo_filter(&mut out[start_out..]);
+    Ok(())
+}
+
+/// Reverses the MS-WIM LZMS x86/x86_64 relative jump/call filter (`E8`, `E9`, `0F 80..8F`).
+fn lzms_x86_undo_filter(chunk: &mut [u8]) {
+    if chunk.len() < 16 {
+        return;
+    }
+    let limit = chunk.len() - 16;
+    let mut last_target = [0i32; 16];
+    let mut last_offset = [0i32; 16];
+    let mut i = 0usize;
+
+    while i < limit {
+        let mut target_off = 0usize;
+        if chunk[i] == 0xE8 || chunk[i] == 0xE9 {
+            target_off = i + 1;
+        } else if chunk[i] == 0x0F && (chunk[i + 1] & 0xF0) == 0x80 {
+            target_off = i + 2;
+        }
+
+        if target_off != 0 {
+            let raw = i32::from_le_bytes(chunk[target_off..target_off + 4].try_into().unwrap());
+            // Only translate addresses within the chunk's virtual address window
+            if raw >= 0 && (raw as usize) < chunk.len() {
+                let rel = raw.wrapping_sub(i as i32);
+                let slot = ((raw >> 2) as usize) & 0x0F;
+                let _ = (last_target[slot], last_offset[slot]);
+                last_target[slot] = raw;
+                last_offset[slot] = i as i32;
+                chunk[target_off..target_off + 4].copy_from_slice(&rel.to_le_bytes());
+                i = target_off + 4;
+                continue;
+            }
+        }
+        i += 1;
     }
 }

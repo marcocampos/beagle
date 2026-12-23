@@ -1,8 +1,8 @@
 use beagle_core::device::MockBackend;
 use beagle_core::{
     BiosBootTarget, CancelToken, DeviceBackend, DeviceFilter, DeviceSafetyPolicy, FlashEngine,
-    FlashMode, FlashOptions, FlashStage, FnProgress, MockDevice, PartitionScheme, ProgressEvent,
-    TargetSystem, WindowsUnattendOptions, default_backend, inspect_image,
+    FlashMode, FlashOptions, FlashStage, FnProgress, IsoFilesystem, MockDevice, PartitionScheme,
+    ProgressEvent, TargetSystem, WindowsUnattendOptions, default_backend, inspect_image,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -54,6 +54,12 @@ enum Commands {
         /// Partition table scheme used in `iso` mode (defaults to GPT for UEFI or MBR for BIOS/WinXP)
         #[arg(long, value_enum)]
         scheme: Option<CliPartitionScheme>,
+        /// Target filesystem in `iso` mode: auto, fat32 (with WIM split), or exfat (dual-partition + UEFI chainloader, no 4 GiB limit)
+        #[arg(long, value_enum, default_value_t = CliIsoFilesystem::Auto)]
+        fs: CliIsoFilesystem,
+        /// Optional custom BOOTX64.EFI binary to place on the 2 MiB UEFI ESP in `--fs exfat` mode
+        #[arg(long)]
+        uefi_esp_efi: Option<PathBuf>,
         /// Target firmware system: auto, uefi (GPT), or bios (MBR + Legacy BIOS/UEFI dual-boot)
         #[arg(long, value_enum, default_value_t = CliTargetSystem::Auto)]
         target_system: CliTargetSystem,
@@ -129,6 +135,23 @@ impl From<CliTargetSystem> for TargetSystem {
             CliTargetSystem::Auto => TargetSystem::Auto,
             CliTargetSystem::Uefi => TargetSystem::Uefi,
             CliTargetSystem::Bios => TargetSystem::Bios,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliIsoFilesystem {
+    Auto,
+    Fat32,
+    Exfat,
+}
+
+impl From<CliIsoFilesystem> for IsoFilesystem {
+    fn from(value: CliIsoFilesystem) -> Self {
+        match value {
+            CliIsoFilesystem::Auto => IsoFilesystem::Auto,
+            CliIsoFilesystem::Fat32 => IsoFilesystem::Fat32,
+            CliIsoFilesystem::Exfat => IsoFilesystem::Exfat,
         }
     }
 }
@@ -291,6 +314,8 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             target,
             mode,
             scheme,
+            fs,
+            uefi_esp_efi,
             target_system,
             bios,
             label,
@@ -363,6 +388,8 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 verify: !no_verify,
                 eject,
                 safety,
+                iso_filesystem: fs.into(),
+                uefi_esp_efi_override: uefi_esp_efi,
                 windows_unattend,
                 ..FlashOptions::default()
             };
@@ -456,9 +483,17 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                let extra = match (report.partition_scheme, report.bios_boot_target) {
-                    (Some(sch), BiosBootTarget::None) => format!(" [{sch:?}]"),
-                    (Some(sch), tgt) => format!(" [{sch:?}, Legacy BIOS: {tgt:?}]"),
+                let extra = match (
+                    report.partition_scheme,
+                    report.filesystem,
+                    report.bios_boot_target,
+                ) {
+                    (Some(sch), Some(IsoFilesystem::Exfat), _) => format!(" [{sch:?}, exFAT+UEFI]"),
+                    (Some(sch), Some(IsoFilesystem::Fat32), BiosBootTarget::None) => {
+                        format!(" [{sch:?}, FAT32]")
+                    }
+                    (Some(sch), _, BiosBootTarget::None) => format!(" [{sch:?}]"),
+                    (Some(sch), _, tgt) => format!(" [{sch:?}, Legacy BIOS: {tgt:?}]"),
                     _ => String::new(),
                 };
                 println!(

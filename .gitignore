@@ -1,4 +1,5 @@
 /target
+/uefi-exfat/target
 **/*.rs.bk
 .DS_Store
 *.iso
