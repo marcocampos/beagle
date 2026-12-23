@@ -13,6 +13,7 @@ pub enum FlashStage {
     Writing,
     Extracting,
     SplittingWim,
+    InstallingBootloader,
     Flushing,
     Verifying,
     Ejecting,

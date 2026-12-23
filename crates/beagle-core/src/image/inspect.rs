@@ -39,8 +39,10 @@ pub enum ImageKind {
     RawDisk,
     /// Hybrid ISO9660/UDF image that also carries an MBR/GPT boot sector (e.g., Ubuntu, Fedora, Arch).
     HybridIso,
-    /// Windows 10/11 installation ISO (UDF/ISO9660 containing `sources/boot.wim` & `sources/install.wim|esd`).
+    /// Windows 10/11/7 installation ISO (UDF/ISO9660 containing `sources/boot.wim` & `sources/install.wim|esd`).
     WindowsIso,
+    /// Windows XP / Server 2003 Legacy BIOS installation ISO (`I386/TXTSETUP.SIF` & `I386/SETUPLDR.BIN`).
+    WindowsXpIso,
     /// Standard ISO9660/UDF image without a hybrid MBR/GPT boot header.
     StandardIso,
     /// Unrecognized raw binary image.
@@ -53,6 +55,7 @@ impl std::fmt::Display for ImageKind {
             Self::RawDisk => "Raw Disk Image",
             Self::HybridIso => "Hybrid Bootable ISO",
             Self::WindowsIso => "Windows Installation ISO",
+            Self::WindowsXpIso => "Windows XP/2003 Legacy BIOS ISO",
             Self::StandardIso => "Standard ISO",
             Self::Unknown => "Raw Binary Image",
         };
@@ -68,6 +71,8 @@ pub enum RecommendedFlashMode {
     Raw,
     /// Partition GPT + FAT32, extract Windows ISO contents, and split `install.wim` if > 4 GiB.
     WindowsUefi,
+    /// Partition MBR + FAT32, extract Windows XP/2003 ISO contents, and install Legacy BIOS NTLDR bootcode.
+    WindowsBios,
     /// Partition GPT + FAT32 and extract ISO contents.
     IsoExtract,
 }
@@ -158,6 +163,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
 
     // For uncompressed ISO/UDF images, inspect internal file tree to detect Windows ISOs and >4GiB install.wim.
     let mut is_windows_iso = false;
+    let mut is_windows_xp = false;
     let mut volume_label = iso_label;
     let mut install_wim_size: Option<u64> = None;
 
@@ -175,6 +181,8 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
             let mut has_boot_wim = false;
             let mut has_install_image = false;
             let mut has_efi_boot = false;
+            let mut has_xp_txtsetup = false;
+            let mut has_xp_setupldr = false;
 
             for entry in &entries {
                 let lower = entry.path.to_ascii_lowercase();
@@ -183,13 +191,22 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
                 } else if lower == "sources/install.wim" || lower == "sources/install.esd" {
                     has_install_image = true;
                     install_wim_size = Some(entry.size);
-                } else if lower == "efi/boot/bootx64.efi" || lower == "efi/boot/bootaa64.efi" {
+                } else if lower == "efi/boot/bootx64.efi"
+                    || lower == "efi/boot/bootaa64.efi"
+                    || lower == "bootmgr.efi"
+                {
                     has_efi_boot = true;
+                } else if lower == "i386/txtsetup.sif" {
+                    has_xp_txtsetup = true;
+                } else if lower == "i386/setupldr.bin" {
+                    has_xp_setupldr = true;
                 }
             }
 
             if has_boot_wim && (has_install_image || has_efi_boot) {
                 is_windows_iso = true;
+            } else if has_xp_txtsetup && has_xp_setupldr {
+                is_windows_xp = true;
             }
         }
     }
@@ -200,6 +217,8 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
 
     let kind = if is_windows_iso {
         ImageKind::WindowsIso
+    } else if is_windows_xp {
+        ImageKind::WindowsXpIso
     } else if (has_iso9660 || has_udf) && (has_mbr || has_gpt) {
         ImageKind::HybridIso
     } else if has_iso9660 || has_udf {
@@ -212,6 +231,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
 
     let recommended_mode = match kind {
         ImageKind::WindowsIso => RecommendedFlashMode::WindowsUefi,
+        ImageKind::WindowsXpIso => RecommendedFlashMode::WindowsBios,
         ImageKind::StandardIso => RecommendedFlashMode::IsoExtract,
         ImageKind::HybridIso | ImageKind::RawDisk | ImageKind::Unknown => RecommendedFlashMode::Raw,
     };

@@ -1,13 +1,15 @@
-use super::{FlashMode, FlashOptions, FlashReport};
+use super::{FlashMode, FlashOptions, FlashReport, TargetSystem};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::inspect::FAT32_MAX_FILE_SIZE;
-use crate::image::{ArchiveEntryKind, CompressionFormat, ImageInfo, IsoArchive};
-use crate::partition::create_single_partition;
+use crate::image::{ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive};
 use crate::partition::fat32::{create_fat_file, ensure_dir_all, format_and_open_fat32};
+use crate::partition::{
+    BiosBootTarget, PartitionScheme, create_single_partition, install_fat32_bios_vbr,
+};
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::windows::split_wim;
 use crate::{BeagleError, Result};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
 const COPY_BUF_SIZE: usize = 1024 * 1024;
@@ -59,19 +61,51 @@ pub fn flash_iso(
         });
     }
 
+    // Resolve effective partition scheme & Legacy BIOS VBR target
+    let effective_scheme = match (options.partition_scheme, options.target_system) {
+        (Some(explicit), _) => explicit,
+        (None, TargetSystem::Uefi) => PartitionScheme::Gpt,
+        (None, TargetSystem::Bios) => PartitionScheme::Mbr,
+        (None, TargetSystem::Auto) => match image.kind {
+            ImageKind::WindowsXpIso => PartitionScheme::Mbr,
+            _ => PartitionScheme::Gpt,
+        },
+    };
+
+    let has_bootmgr = entries
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case("bootmgr"));
+    let has_xp_setupldr = entries
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case("i386/setupldr.bin"));
+
+    let bios_boot_target = if effective_scheme == PartitionScheme::Mbr
+        && options.target_system != TargetSystem::Uefi
+    {
+        if has_bootmgr {
+            BiosBootTarget::WindowsBootmgr
+        } else if has_xp_setupldr {
+            BiosBootTarget::WindowsNtldr
+        } else {
+            BiosBootTarget::None
+        }
+    } else {
+        BiosBootTarget::None
+    };
+
     let mut handle = backend.open_rw(device)?;
 
-    // 1. Write partition table (GPT or MBR)
+    // 1. Write partition table (GPT or MBR; MBR automatically embeds Stage-0 Legacy BIOS bootcode)
     cancel.check()?;
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Partitioning,
         message: format!(
             "Creating {:?} partition table on {}",
-            options.partition_scheme,
+            effective_scheme,
             device.device_path.display()
         ),
     });
-    let layout = create_single_partition(&mut *handle, options.partition_scheme, &volume_label)?;
+    let layout = create_single_partition(&mut *handle, effective_scheme, &volume_label)?;
 
     // 2. Format FAT32 directly onto the partition
     cancel.check()?;
@@ -130,7 +164,8 @@ pub fn flash_iso(
                 .or_else(|| file_name.strip_suffix(".WIM"))
                 .unwrap_or(file_name);
 
-            let mut wim_reader = archive.open_entry_reader(&entry.path)?;
+            let mut wim_reader =
+                BufReader::with_capacity(4 * 1024 * 1024, archive.open_entry_reader(&entry.path)?);
             let split_res = split_wim(
                 &mut wim_reader,
                 stem,
@@ -212,42 +247,70 @@ pub fn flash_iso(
         bytes_per_sec: bytes_written as f64 / secs,
     });
 
-    // Windows 7 x64 UEFI compatibility fix:
-    // Official Windows 7 x64 ISOs include `bootmgr.efi` at the root but omit `efi/boot/bootx64.efi`.
-    // Copying `bootmgr.efi` -> `efi/boot/bootx64.efi` enables UEFI firmware discovery on USB.
+    // Windows 7 x64 UEFI note:
+    // Official Windows 7 x64 ISOs omit `efi/boot/bootx64.efi` from the ISO root (`bootmgr.efi`
+    // is PE subsystem 16 and `efisys*.bin` contains CD-ROM-only `cdboot`). Warn clearly rather
+    // than writing an unbootable EFI stub.
     let has_efi_bootx64 = entries
         .iter()
         .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootx64.efi"));
-    let has_bootmgr_efi = entries
-        .iter()
-        .any(|e| e.path.eq_ignore_ascii_case("bootmgr.efi"));
-    if !has_efi_bootx64
-        && has_bootmgr_efi
-        && let Ok(mut reader) = archive.open_entry_reader("bootmgr.efi")
-    {
-        let mut out_file = create_fat_file(&fs, "efi/boot/bootx64.efi")?;
-        let copied = std::io::copy(&mut reader, &mut out_file)?;
-        out_file.flush()?;
-        bytes_written += copied;
+    if !has_efi_bootx64 && image.kind == ImageKind::WindowsIso {
         progress.on_event(ProgressEvent::Warning {
-            message: "Synthesized efi/boot/bootx64.efi from bootmgr.efi for Windows 7 UEFI USB boot"
-                .into(),
+            message: "ISO omits efi/boot/bootx64.efi (typical of Windows 7 ISOs). Use --bios on Legacy BIOS/CSM systems, or extract Windows/Boot/EFI/bootmgfw.efi from sources/install.wim to efi/boot/bootx64.efi for UEFI.".into(),
         });
     }
 
-    // 4. Cleanly unmount FAT32 volume & flush all cached blocks to hardware
+    // Windows XP / Server 2003 Legacy BIOS boot staging:
+    // Stage SETUPLDR.BIN -> NTLDR, NTDETECT.COM, TXTSETUP.SIF (and BOOTFONT.BIN) at volume root
+    // so the FAT32 NTLDR VBR can chainload XP text-mode setup.
+    if bios_boot_target == BiosBootTarget::WindowsNtldr {
+        let xp_stage_files: &[(&str, &str)] = &[
+            ("i386/setupldr.bin", "NTLDR"),
+            ("i386/ntdetect.com", "NTDETECT.COM"),
+            ("i386/txtsetup.sif", "TXTSETUP.SIF"),
+            ("i386/bootfont.bin", "BOOTFONT.BIN"),
+        ];
+        for &(src, dest) in xp_stage_files {
+            let already_at_root = entries.iter().any(|e| e.path.eq_ignore_ascii_case(dest));
+            if !already_at_root
+                && let Ok(mut reader) = archive.open_entry_reader(src)
+            {
+                let mut out_file = create_fat_file(&fs, dest)?;
+                let copied = std::io::copy(&mut reader, &mut out_file)?;
+                out_file.flush()?;
+                bytes_written += copied;
+            }
+        }
+        progress.on_event(ProgressEvent::Warning {
+            message: "Staged Windows XP Legacy BIOS boot files (NTLDR, NTDETECT.COM, TXTSETUP.SIF). Note: vanilla XP SP3 ISOs without slipstreamed USB storage boot drivers may require BIOS USB-CDROM emulation on some chipsets to avoid STOP 0x7B.".into(),
+        });
+    }
+
+    // 4. Cleanly unmount FAT32 volume before patching raw VBR boot sectors
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Flushing,
-        message: "Finalizing FAT32 volume and syncing device".into(),
+        message: "Finalizing FAT32 volume".into(),
     });
     fs.unmount()
         .map_err(|e| BeagleError::FilesystemError(format!("FAT32 unmount failed: {e}")))?;
+
+    // 5. Install Legacy BIOS FAT32 VBR (Stage-1 + Stage-2 + BPB_HiddSec) when targeting BIOS/MBR
+    if bios_boot_target != BiosBootTarget::None {
+        progress.on_event(ProgressEvent::StageChanged {
+            stage: FlashStage::InstallingBootloader,
+            message: format!("Installing Legacy BIOS FAT32 VBR ({bios_boot_target:?})"),
+        });
+        install_fat32_bios_vbr(&mut *handle, &layout, bios_boot_target)?;
+    }
+
     handle.sync_all_data()?;
 
     Ok(FlashReport {
         device: device.clone(),
         image: image.clone(),
         effective_mode: FlashMode::Iso,
+        partition_scheme: Some(effective_scheme),
+        bios_boot_target,
         bytes_written,
         files_extracted: Some(files_done),
         wim_parts_created,

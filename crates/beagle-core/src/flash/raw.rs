@@ -135,6 +135,8 @@ pub fn flash_raw(
         device: device.clone(),
         image: image.clone(),
         effective_mode: FlashMode::Raw,
+        partition_scheme: None,
+        bios_boot_target: crate::partition::BiosBootTarget::None,
         bytes_written,
         files_extracted: None,
         wim_parts_created: None,

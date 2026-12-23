@@ -1,6 +1,6 @@
 use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 pub const WIM_MAGIC: &[u8; 8] = b"MSWIM\0\0\0";
 pub const WIM_HEADER_SIZE: u32 = 208;
@@ -225,6 +225,11 @@ where
         }
     }
 
+    // Sort resources by source file offset so reading the 6+ GiB WIM is strictly sequential
+    // instead of hundreds of thousands of random seeks (WIM lookup tables are ordered by hash).
+    metadata_entries.sort_unstable_by_key(|e| e.hdr.offset);
+    data_entries.sort_unstable_by_key(|e| e.hdr.offset);
+
     // 3. Read raw XML metadata (included in every .swm part)
     let xml_len = src_hdr.xml_data.size_in_wim as usize;
     let mut xml_buf = vec![0u8; xml_len];
@@ -288,8 +293,8 @@ where
         return Err(BeagleError::WimError("too many WIM split parts".into()));
     }
 
-    // 5. Stream each part out
-    let mut copy_buf = vec![0u8; 1024 * 1024]; // 1 MiB copy buffer
+    // 5. Stream each part out using a 4 MiB BufWriter to coalesce small WIM resources & lookup entries
+    let mut copy_buf = vec![0u8; 4 * 1024 * 1024]; // 4 MiB copy buffer
     let mut part_names = Vec::with_capacity(total_parts);
     let mut total_bytes_written: u64 = 0;
 
@@ -298,7 +303,8 @@ where
 
         let part_num = idx + 1;
         let filename = swm_part_filename(base_stem, part_num);
-        let mut out = create_part(part_num, &filename)?;
+        let raw_out = create_part(part_num, &filename)?;
+        let mut out = BufWriter::with_capacity(4 * 1024 * 1024, raw_out);
 
         // Write placeholder 208-byte header
         out.seek(SeekFrom::Start(0))?;
@@ -309,6 +315,7 @@ where
 
         let mut updated_entries = Vec::with_capacity(entries.len());
         let mut new_boot_metadata = ResHdrShort::default();
+        let mut cur_src_pos: Option<u64> = None;
 
         for entry in entries {
             cancel.check()?;
@@ -329,8 +336,10 @@ where
                 };
             }
 
-            // Copy resource payload verbatim from source WIM
-            source.seek(SeekFrom::Start(src_offset))?;
+            // Copy resource payload verbatim from source WIM (skip redundant seeks when contiguous)
+            if cur_src_pos != Some(src_offset) {
+                source.seek(SeekFrom::Start(src_offset))?;
+            }
             let mut remaining = src_len;
             while remaining > 0 {
                 cancel.check()?;
@@ -342,6 +351,7 @@ where
                 total_bytes_written += want as u64;
                 on_bytes(want as u64);
             }
+            cur_src_pos = Some(src_offset + src_len);
 
             let mut updated = entry;
             updated.hdr.offset = new_offset;
@@ -349,7 +359,7 @@ where
             updated_entries.push(updated);
         }
 
-        // Write this part's Lookup Table
+        // Write this part's Lookup Table (buffered in 4 MiB chunks)
         let lookup_offset = cur_offset;
         let lookup_bytes_len = (updated_entries.len() * RESHDR_DISK_SIZE) as u64;
         let mut entry_raw = [0u8; RESHDR_DISK_SIZE];
@@ -369,7 +379,7 @@ where
             on_bytes(xml_buf.len() as u64);
         }
 
-        // Finalize 208-byte header at offset 0
+        // Finalize 208-byte header at offset 0 (BufWriter::seek flushes buffered tail first)
         let part_hdr = WimHeader {
             cb_size: WIM_HEADER_SIZE,
             version: src_hdr.version,

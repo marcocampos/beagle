@@ -4,7 +4,7 @@ pub mod verify;
 
 use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
 use crate::image::{ImageInfo, RecommendedFlashMode, inspect_image};
-use crate::partition::PartitionScheme;
+use crate::partition::{BiosBootTarget, PartitionScheme};
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
@@ -24,11 +24,27 @@ pub enum FlashMode {
     Iso,
 }
 
+/// Target firmware boot mode when creating partitioned USB drives in `Iso` mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetSystem {
+    /// Automatically choose UEFI (GPT) for Win7/10/11, Legacy BIOS (MBR) for WinXP,
+    /// or BIOS+UEFI dual-boot when `PartitionScheme::Mbr` is explicitly chosen.
+    #[default]
+    Auto,
+    /// Pure UEFI boot (GPT + FAT32).
+    Uefi,
+    /// Legacy BIOS + UEFI dual-boot (MBR with Stage-0 bootcode + FAT32 VBR for BOOTMGR/NTLDR).
+    Bios,
+}
+
 /// Configuration for a flash operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlashOptions {
     pub mode: FlashMode,
-    pub partition_scheme: PartitionScheme,
+    /// Explicit partition scheme, or `None` to choose automatically based on image & `target_system`.
+    pub partition_scheme: Option<PartitionScheme>,
+    pub target_system: TargetSystem,
     pub volume_label: Option<String>,
     pub verify: bool,
     pub eject: bool,
@@ -41,7 +57,8 @@ impl Default for FlashOptions {
     fn default() -> Self {
         Self {
             mode: FlashMode::Auto,
-            partition_scheme: PartitionScheme::Gpt,
+            partition_scheme: None,
+            target_system: TargetSystem::Auto,
             volume_label: None,
             verify: true,
             eject: false,
@@ -57,6 +74,8 @@ pub struct FlashReport {
     pub device: BlockDevice,
     pub image: ImageInfo,
     pub effective_mode: FlashMode,
+    pub partition_scheme: Option<PartitionScheme>,
+    pub bios_boot_target: BiosBootTarget,
     pub bytes_written: u64,
     pub files_extracted: Option<usize>,
     pub wim_parts_created: Option<usize>,
@@ -111,9 +130,9 @@ impl<'a> FlashEngine<'a> {
         let effective_mode = match options.mode {
             FlashMode::Auto => match image_info.recommended_mode {
                 RecommendedFlashMode::Raw => FlashMode::Raw,
-                RecommendedFlashMode::WindowsUefi | RecommendedFlashMode::IsoExtract => {
-                    FlashMode::Iso
-                }
+                RecommendedFlashMode::WindowsUefi
+                | RecommendedFlashMode::WindowsBios
+                | RecommendedFlashMode::IsoExtract => FlashMode::Iso,
             },
             explicit => explicit,
         };

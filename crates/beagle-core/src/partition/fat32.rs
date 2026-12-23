@@ -5,28 +5,37 @@ use fatfs::{FatType, FileSystem, FormatVolumeOptions, FsOptions};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-/// Block cache unit size (64 KiB, always a multiple of 512 and 4096).
-const CACHE_BLOCK_SIZE: usize = 64 * 1024;
-/// Maximum number of cached 64 KiB blocks (~16 MiB RAM) before flushing dirty blocks.
-const MAX_CACHED_BLOCKS: usize = 256;
+/// Block cache unit size (32 KiB — matches Microsoft FAT32 cluster size for >=32 GiB drives,
+/// eliminating read-before-write amplification on full-cluster sequential writes).
+const CACHE_BLOCK_SIZE: usize = 32 * 1024;
+/// Maximum number of cached 32 KiB blocks (~32 MiB RAM) before flushing & evicting cold blocks.
+const MAX_CACHED_BLOCKS: usize = 1024;
+/// Maximum coalesced sequential write burst (4 MiB) flushed to the underlying raw block device.
+const MAX_FLUSH_BURST_BYTES: usize = 4 * 1024 * 1024;
 
 struct CachedBlock {
     data: Vec<u8>,
     dirty: bool,
+    last_used: u64,
 }
 
 /// Sector-aligned, write-back cached slice over a partition region of a `DeviceHandle`.
 ///
 /// Guarantees every underlying `read()`/`write()` is aligned to `sector_size` (critical for
-/// macOS `/dev/rdiskN` raw character devices) while coalescing small `fatfs` metadata updates
-/// into fast sequential block writes.
+/// macOS `/dev/rdiskN` raw character devices) while coalescing dirty blocks into large
+/// sequential bursts (up to 4 MiB) and keeping hot FAT/directory blocks cached in RAM.
 pub struct AlignedPartitionIo<'a> {
     handle: &'a mut dyn DeviceHandle,
     base_offset: u64,
     length: u64,
     sector_size: usize,
+    /// Byte phase (`0..CACHE_BLOCK_SIZE`, multiple of `sector_size`) aligning cache blocks
+    /// to FAT32 cluster boundaries so sequential 32 KiB cluster writes avoid read-before-write.
+    phase: usize,
     pos: u64,
+    tick: u64,
     cache: BTreeMap<u64, CachedBlock>,
+    flush_buf: Vec<u8>,
 }
 
 impl<'a> AlignedPartitionIo<'a> {
@@ -36,68 +45,180 @@ impl<'a> AlignedPartitionIo<'a> {
             base_offset: layout.byte_offset,
             length: layout.byte_length,
             sector_size: (layout.sector_size.max(512)) as usize,
+            phase: 0,
             pos: 0,
+            tick: 0,
             cache: BTreeMap::new(),
+            flush_buf: Vec::new(),
         }
     }
 
-    fn block_len(&self, block_idx: u64) -> usize {
-        let block_start = block_idx * CACHE_BLOCK_SIZE as u64;
-        let remaining = self.length.saturating_sub(block_start);
-        (remaining as usize).min(CACHE_BLOCK_SIZE)
+    /// Re-aligns cache block boundaries to `data_start_offset % CACHE_BLOCK_SIZE` after formatting.
+    pub fn align_to_data_offset(&mut self, data_start_offset: u64) -> io::Result<()> {
+        let new_phase = (data_start_offset % CACHE_BLOCK_SIZE as u64) as usize;
+        if new_phase == self.phase || !new_phase.is_multiple_of(self.sector_size) {
+            return Ok(());
+        }
+        self.flush_cache()?;
+        self.cache.clear();
+        self.phase = new_phase;
+        Ok(())
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn pos_to_block(&self, pos: u64) -> (u64, u64, usize) {
+        if self.phase == 0 {
+            let idx = pos / CACHE_BLOCK_SIZE as u64;
+            let start = idx * CACHE_BLOCK_SIZE as u64;
+            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            (idx, start, len)
+        } else if pos < self.phase as u64 {
+            let len = self.length.min(self.phase as u64) as usize;
+            (0, 0, len)
+        } else {
+            let shifted = pos - self.phase as u64;
+            let idx = 1 + shifted / CACHE_BLOCK_SIZE as u64;
+            let start = self.phase as u64 + (idx - 1) * CACHE_BLOCK_SIZE as u64;
+            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            (idx, start, len)
+        }
+    }
+
+    fn block_bounds(&self, block_idx: u64) -> (u64, usize) {
+        if self.phase == 0 {
+            let start = block_idx * CACHE_BLOCK_SIZE as u64;
+            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            (start, len)
+        } else if block_idx == 0 {
+            (0, self.length.min(self.phase as u64) as usize)
+        } else {
+            let start = self.phase as u64 + (block_idx - 1) * CACHE_BLOCK_SIZE as u64;
+            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            (start, len)
+        }
+    }
+
+    fn ensure_cache_capacity(&mut self) -> io::Result<()> {
+        if self.cache.len() < MAX_CACHED_BLOCKS {
+            return Ok(());
+        }
+        // Flush all dirty blocks in coalesced sequential runs, then evict the oldest half
+        // so hot FAT1/FAT2/FSInfo/directory blocks remain resident in RAM.
+        self.flush_cache()?;
+        let mut entries: Vec<(u64, u64)> = self
+            .cache
+            .iter()
+            .map(|(&idx, b)| (b.last_used, idx))
+            .collect();
+        entries.sort_unstable();
+        let evict_count = entries.len() / 2;
+        for &(_, idx) in &entries[..evict_count] {
+            self.cache.remove(&idx);
+        }
+        Ok(())
     }
 
     fn load_block(&mut self, block_idx: u64) -> io::Result<()> {
         if self.cache.contains_key(&block_idx) {
+            let t = self.next_tick();
+            if let Some(b) = self.cache.get_mut(&block_idx) {
+                b.last_used = t;
+            }
             return Ok(());
         }
-        if self.cache.len() >= MAX_CACHED_BLOCKS {
-            self.flush_cache()?;
-            self.cache.clear();
-        }
+        self.ensure_cache_capacity()?;
 
-        let len = self.block_len(block_idx);
+        let (block_start, len) = self.block_bounds(block_idx);
         let aligned_len = align_up(len, self.sector_size);
         let mut buf = vec![0u8; aligned_len];
 
-        let abs_offset = self.base_offset + block_idx * CACHE_BLOCK_SIZE as u64;
+        let abs_offset = self.base_offset + block_start;
         self.handle.seek(SeekFrom::Start(abs_offset))?;
         read_all_or_eof(self.handle, &mut buf)?;
         buf.truncate(len);
 
+        let t = self.next_tick();
         self.cache.insert(
             block_idx,
             CachedBlock {
                 data: buf,
                 dirty: false,
+                last_used: t,
             },
         );
         Ok(())
     }
 
     pub fn flush_cache(&mut self) -> io::Result<()> {
-        let mut dirty_keys: Vec<u64> = self
+        // BTreeMap iterates keys in ascending block order automatically.
+        let dirty_keys: Vec<u64> = self
             .cache
             .iter()
             .filter_map(|(&k, v)| if v.dirty { Some(k) } else { None })
             .collect();
-        dirty_keys.sort_unstable();
 
-        for block_idx in dirty_keys {
-            if let Some(block) = self.cache.get_mut(&block_idx) {
-                let abs_offset = self.base_offset + block_idx * CACHE_BLOCK_SIZE as u64;
-                self.handle.seek(SeekFrom::Start(abs_offset))?;
+        if dirty_keys.is_empty() {
+            return Ok(());
+        }
+
+        let mut i = 0;
+        while i < dirty_keys.len() {
+            let start_idx = dirty_keys[i];
+            let (start_off, _) = self.block_bounds(start_idx);
+            let mut end_i = i + 1;
+            let mut run_bytes = self.cache[&start_idx].data.len();
+
+            // Coalesce contiguous dirty blocks up to MAX_FLUSH_BURST_BYTES (4 MiB)
+            while end_i < dirty_keys.len()
+                && dirty_keys[end_i] == dirty_keys[end_i - 1] + 1
+                && run_bytes + self.cache[&dirty_keys[end_i]].data.len() <= MAX_FLUSH_BURST_BYTES
+            {
+                let (prev_off, prev_len) = self.block_bounds(dirty_keys[end_i - 1]);
+                let (next_off, _) = self.block_bounds(dirty_keys[end_i]);
+                if prev_off + prev_len as u64 != next_off {
+                    break;
+                }
+                run_bytes += self.cache[&dirty_keys[end_i]].data.len();
+                end_i += 1;
+            }
+
+            let abs_offset = self.base_offset + start_off;
+            self.handle.seek(SeekFrom::Start(abs_offset))?;
+
+            if end_i == i + 1 {
+                let block = self.cache.get_mut(&start_idx).unwrap();
                 let aligned_len = align_up(block.data.len(), self.sector_size);
                 if aligned_len == block.data.len() {
                     self.handle.write_all(&block.data)?;
                 } else {
-                    let mut padded = vec![0u8; aligned_len];
-                    padded[..block.data.len()].copy_from_slice(&block.data);
-                    self.handle.write_all(&padded)?;
+                    self.flush_buf.clear();
+                    self.flush_buf.extend_from_slice(&block.data);
+                    self.flush_buf.resize(aligned_len, 0);
+                    self.handle.write_all(&self.flush_buf)?;
                 }
                 block.dirty = false;
+            } else {
+                let aligned_len = align_up(run_bytes, self.sector_size);
+                self.flush_buf.clear();
+                self.flush_buf.reserve(aligned_len);
+                for &k in &dirty_keys[i..end_i] {
+                    let block = self.cache.get_mut(&k).unwrap();
+                    self.flush_buf.extend_from_slice(&block.data);
+                    block.dirty = false;
+                }
+                if self.flush_buf.len() < aligned_len {
+                    self.flush_buf.resize(aligned_len, 0);
+                }
+                self.handle.write_all(&self.flush_buf)?;
             }
+
+            i = end_i;
         }
+
         self.handle.flush()?;
         Ok(())
     }
@@ -118,8 +239,8 @@ impl Read for AlignedPartitionIo<'_> {
         let mut done = 0;
 
         while done < max_read {
-            let block_idx = self.pos / CACHE_BLOCK_SIZE as u64;
-            let in_block = (self.pos % CACHE_BLOCK_SIZE as u64) as usize;
+            let (block_idx, block_start, _) = self.pos_to_block(self.pos);
+            let in_block = (self.pos - block_start) as usize;
             self.load_block(block_idx)?;
 
             let block = self.cache.get(&block_idx).unwrap();
@@ -153,29 +274,29 @@ impl Write for AlignedPartitionIo<'_> {
         let mut done = 0;
 
         while done < max_write {
-            let block_idx = self.pos / CACHE_BLOCK_SIZE as u64;
-            let in_block = (self.pos % CACHE_BLOCK_SIZE as u64) as usize;
-            let block_total = self.block_len(block_idx);
+            let (block_idx, block_start, block_total) = self.pos_to_block(self.pos);
+            let in_block = (self.pos - block_start) as usize;
             let take = (block_total - in_block).min(max_write - done);
 
-            // Optimization: if overwriting the entire cached block, avoid reading it from disk first!
+            // Fast path: full-block overwrite avoids reading the block from USB first!
             if !self.cache.contains_key(&block_idx) && in_block == 0 && take == block_total {
-                if self.cache.len() >= MAX_CACHED_BLOCKS {
-                    self.flush_cache()?;
-                    self.cache.clear();
-                }
+                self.ensure_cache_capacity()?;
+                let t = self.next_tick();
                 self.cache.insert(
                     block_idx,
                     CachedBlock {
                         data: buf[done..done + take].to_vec(),
                         dirty: true,
+                        last_used: t,
                     },
                 );
             } else {
                 self.load_block(block_idx)?;
+                let t = self.next_tick();
                 let block = self.cache.get_mut(&block_idx).unwrap();
                 block.data[in_block..in_block + take].copy_from_slice(&buf[done..done + take]);
                 block.dirty = true;
+                block.last_used = t;
             }
 
             done += take;
@@ -252,9 +373,13 @@ pub fn sanitize_fat_label(label: &str) -> [u8; 11] {
 }
 
 /// Selects Microsoft-recommended FAT32 cluster size based on partition capacity.
+/// Ensures at least 65,525 clusters so volumes >= 40 MiB format as true FAT32 (32 reserved sectors).
 pub fn recommended_fat32_cluster_size(partition_bytes: u64, sector_size: u32) -> u32 {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let target = if partition_bytes < 8 * GIB {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let target = if partition_bytes < 260 * MIB {
+        512
+    } else if partition_bytes < 8 * GIB {
         4 * 1024
     } else if partition_bytes < 16 * GIB {
         8 * 1024
@@ -287,6 +412,22 @@ pub fn format_and_open_fat32<'a>(
         .map_err(|e| BeagleError::FilesystemError(format!("FAT32 format failed: {e}")))?;
 
     io.flush_cache()?;
+
+    // Align cache blocks to the exact FAT32 data-cluster start offset so sequential
+    // 32 KiB cluster writes hit full-block overwrites with zero read-before-write.
+    io.seek(SeekFrom::Start(0))?;
+    let mut bpb = [0u8; 64];
+    if io.read_exact(&mut bpb).is_ok() {
+        let bytes_per_sec = u16::from_le_bytes([bpb[11], bpb[12]]) as u64;
+        let rsvd_secs = u16::from_le_bytes([bpb[14], bpb[15]]) as u64;
+        let num_fats = bpb[16] as u64;
+        let fat_sz32 = u32::from_le_bytes([bpb[36], bpb[37], bpb[38], bpb[39]]) as u64;
+        if bytes_per_sec >= 512 && fat_sz32 > 0 {
+            let data_start = (rsvd_secs + num_fats * fat_sz32) * bytes_per_sec;
+            io.align_to_data_offset(data_start)?;
+        }
+    }
+
     io.seek(SeekFrom::Start(0))?;
 
     FileSystem::new(io, FsOptions::new())

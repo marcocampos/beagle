@@ -1,4 +1,7 @@
+pub mod bios;
 pub mod fat32;
+
+pub use bios::{BiosBootTarget, install_fat32_bios_vbr};
 
 use crate::device::DeviceHandle;
 use crate::{BeagleError, Result};
@@ -236,6 +239,9 @@ fn write_mbr(
     }
 
     let mut mbr = vec![0u8; sector_size as usize];
+    // Install Stage-0 Legacy BIOS LBA MBR bootloader in bytes 0..440
+    mbr[..bios::MBR_BOOT_CODE.len()].copy_from_slice(bios::MBR_BOOT_CODE);
+
     // Random 4-byte disk signature at 440..444
     let sig = Uuid::new_v4();
     mbr[440..444].copy_from_slice(&sig.as_bytes()[..4]);

@@ -1,7 +1,10 @@
 use beagle_core::device::MockBackend;
 use beagle_core::image::IsoArchive;
+use beagle_core::partition::bios::{
+    FAT32_VBR_STAGE1, MBR_BOOT_CODE, STAGE2_TARGET_NAME_OFFSET,
+};
 use beagle_core::partition::fat32::AlignedPartitionIo;
-use beagle_core::partition::{PartitionLayout, PartitionScheme};
+use beagle_core::partition::{BiosBootTarget, PartitionLayout, PartitionScheme};
 use beagle_core::windows::{
     FLAG_HEADER_SPANNED, RESHDR_DISK_SIZE, RESHDR_FLAG_METADATA, ResHdrShort, WIM_HEADER_SIZE,
     WimHeader, WimLookupEntry,
@@ -9,7 +12,7 @@ use beagle_core::windows::{
 use beagle_core::{
     BeagleError, CancelToken, CompressionFormat, DeviceBackend, DeviceSafetyPolicy, FlashEngine,
     FlashMode, FlashOptions, FlashStage, FnProgress, ImageKind, MockDevice, NoopProgress,
-    ProgressEvent, inspect_image,
+    ProgressEvent, TargetSystem, inspect_image,
 };
 use fatfs::{FileSystem, FsOptions};
 use flate2::Compression;
@@ -562,7 +565,7 @@ fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
 
     let opts = FlashOptions {
         mode: FlashMode::Auto,
-        partition_scheme: PartitionScheme::Gpt,
+        partition_scheme: Some(PartitionScheme::Gpt),
         wim_split_bytes: 80 * 1024, // Force multi-part .swm split
         ..FlashOptions::default()
     };
@@ -798,7 +801,7 @@ fn iso9660_standard_iso_and_mbr_fat32_extraction() {
 
     let opts = FlashOptions {
         mode: FlashMode::Iso,
-        partition_scheme: PartitionScheme::Mbr,
+        partition_scheme: Some(PartitionScheme::Mbr),
         ..FlashOptions::default()
     };
 
@@ -857,4 +860,215 @@ fn large_240gib_sparse_device_gpt_and_fat32_format_succeeds() {
     f.flush().unwrap();
     drop(f);
     fs.unmount().unwrap();
+}
+
+#[test]
+fn legacy_bios_bootmgr_mbr_vbr_and_backup_sectors_verified() {
+    use beagle_core::partition::{create_single_partition, install_fat32_bios_vbr};
+    use beagle_core::partition::fat32::{create_fat_file, format_and_open_fat32};
+
+    let dir = TempDir::new().unwrap();
+    let usb_path = dir.path().join("bios_usb.bin");
+    let mock = MockDevice::create("bios_usb", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let layout = {
+        let mut handle = backend.open_rw(&mock.info).unwrap();
+        let layout = create_single_partition(&mut *handle, PartitionScheme::Mbr, "WIN7_BIOS").unwrap();
+        let fs = format_and_open_fat32(&mut *handle, &layout, "WIN7_BIOS").unwrap();
+        let mut f = create_fat_file(&fs, "bootmgr").unwrap();
+        f.write_all(b"FAKE_BOOTMGR_PAYLOAD").unwrap();
+        f.flush().unwrap();
+        drop(f);
+        fs.unmount().unwrap();
+        install_fat32_bios_vbr(&mut *handle, &layout, BiosBootTarget::WindowsBootmgr).unwrap();
+        handle.sync_all_data().unwrap();
+        layout
+    };
+
+    // 1. Verify Stage-0 MBR boot code and active partition entry at LBA 0
+    let mut raw = File::open(&usb_path).unwrap();
+    let mut lba0 = [0u8; 512];
+    raw.read_exact(&mut lba0).unwrap();
+    assert_eq!(&lba0[..MBR_BOOT_CODE.len()], MBR_BOOT_CODE);
+    assert_eq!(lba0[446], 0x80);
+    assert_eq!(lba0[450], 0x0C);
+    assert_eq!(&lba0[510..512], &[0x55, 0xAA]);
+
+    // 2. Verify FAT32 VBR (sector 0), Stage-2 (sector 2), and backup copies (sectors 6 & 8)
+    let read_part_sec = |f: &mut File, rel_sec: u64| -> [u8; 512] {
+        let mut buf = [0u8; 512];
+        f.seek(SeekFrom::Start(layout.byte_offset + rel_sec * 512)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        buf
+    };
+    let vbr = read_part_sec(&mut raw, 0);
+    let stage2 = read_part_sec(&mut raw, 2);
+    let rsvd_sec = u16::from_le_bytes([vbr[14], vbr[15]]) as u64;
+    let bk_sec = u16::from_le_bytes([vbr[50], vbr[51]]) as u64;
+    let bk_vbr = read_part_sec(&mut raw, bk_sec);
+
+    assert_eq!(&vbr[0..3], &[0xEB, 0x58, 0x90]);
+    assert_eq!(u16::from_le_bytes([vbr[24], vbr[25]]), 63);
+    assert_eq!(u16::from_le_bytes([vbr[26], vbr[27]]), 255);
+    assert_eq!(
+        u32::from_le_bytes(vbr[28..32].try_into().unwrap()),
+        layout.start_lba as u32
+    );
+    assert_eq!(vbr[64], 0x80);
+    assert_eq!(&vbr[90..90 + FAT32_VBR_STAGE1.len()], FAT32_VBR_STAGE1);
+    assert_eq!(&vbr[510..512], &[0x55, 0xAA]);
+
+    assert_eq!(
+        &stage2[STAGE2_TARGET_NAME_OFFSET..STAGE2_TARGET_NAME_OFFSET + 11],
+        b"BOOTMGR    "
+    );
+    assert_eq!(&stage2[510..512], &[0x55, 0xAA]);
+    assert_eq!(vbr, bk_vbr);
+    if bk_sec + 2 < rsvd_sec {
+        let bk_stage2 = read_part_sec(&mut raw, bk_sec + 2);
+        assert_eq!(stage2, bk_stage2);
+    }
+
+    // 3. Ensure FAT32 filesystem remains 100% readable after VBR installation
+    let mut handle = backend.open_rw(&mock.info).unwrap();
+    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let mut bootmgr = Vec::new();
+    fat.root_dir()
+        .open_file("bootmgr")
+        .unwrap()
+        .read_to_end(&mut bootmgr)
+        .unwrap();
+    assert_eq!(bootmgr, b"FAKE_BOOTMGR_PAYLOAD");
+}
+
+#[test]
+fn windows_xp_iso_auto_detects_bios_mbr_ntldr_and_stages_root_files() {
+    const SEC: usize = 2048;
+    let dir = TempDir::new().unwrap();
+
+    let setupldr = b"XP_SETUPLDR_BINARY";
+    let ntdetect = b"XP_NTDETECT_COM";
+    let txtsetup = b"[SetupData]\r\nSetupSourcePath = \"\\\"\r\n";
+
+    // Minimal ISO9660 image with I386/{SETUPLDR.BIN, NTDETECT.COM, TXTSETUP.SIF}
+    let mut iso = vec![0u8; 26 * SEC];
+
+    let pvd = &mut iso[16 * SEC..17 * SEC];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    pvd[40..49].copy_from_slice(b"WINXP_SP3");
+    let root_rec = &mut pvd[156..190];
+    root_rec[0] = 34;
+    root_rec[2..6].copy_from_slice(&18u32.to_le_bytes());
+    root_rec[10..14].copy_from_slice(&(SEC as u32).to_le_bytes());
+    root_rec[25] = 0x02;
+    root_rec[32] = 1;
+    root_rec[33] = 0x00;
+
+    let term = &mut iso[17 * SEC..18 * SEC];
+    term[0] = 255;
+    term[1..6].copy_from_slice(b"CD001");
+    term[6] = 1;
+
+    let write_iso_rec = |buf: &mut [u8], off: usize, lba: u32, len: u32, flags: u8, name: &[u8]| -> usize {
+        let rec_len = (33 + name.len() + 1) & !1;
+        buf[off] = rec_len as u8;
+        buf[off + 2..off + 6].copy_from_slice(&lba.to_le_bytes());
+        buf[off + 10..off + 14].copy_from_slice(&len.to_le_bytes());
+        buf[off + 25] = flags;
+        buf[off + 32] = name.len() as u8;
+        buf[off + 33..off + 33 + name.len()].copy_from_slice(name);
+        off + rec_len
+    };
+
+    // Sector 18: Root directory containing I386 (at sector 19)
+    let root_dir = &mut iso[18 * SEC..19 * SEC];
+    let mut p = write_iso_rec(root_dir, 0, 18, SEC as u32, 0x02, &[0x00]);
+    p = write_iso_rec(root_dir, p, 18, SEC as u32, 0x02, &[0x01]);
+    write_iso_rec(root_dir, p, 19, SEC as u32, 0x02, b"I386");
+
+    // Sector 19: I386 directory containing SETUPLDR.BIN (20), NTDETECT.COM (21), TXTSETUP.SIF (22)
+    let i386_dir = &mut iso[19 * SEC..20 * SEC];
+    let mut p = write_iso_rec(i386_dir, 0, 19, SEC as u32, 0x02, &[0x00]);
+    p = write_iso_rec(i386_dir, p, 18, SEC as u32, 0x02, &[0x01]);
+    p = write_iso_rec(i386_dir, p, 20, setupldr.len() as u32, 0x00, b"SETUPLDR.BIN;1");
+    p = write_iso_rec(i386_dir, p, 21, ntdetect.len() as u32, 0x00, b"NTDETECT.COM;1");
+    write_iso_rec(i386_dir, p, 22, txtsetup.len() as u32, 0x00, b"TXTSETUP.SIF;1");
+
+    iso[20 * SEC..20 * SEC + setupldr.len()].copy_from_slice(setupldr);
+    iso[21 * SEC..21 * SEC + ntdetect.len()].copy_from_slice(ntdetect);
+    iso[22 * SEC..22 * SEC + txtsetup.len()].copy_from_slice(txtsetup);
+
+    let xp_iso = dir.path().join("winxp.iso");
+    fs::write(&xp_iso, &iso).unwrap();
+
+    // 1. Inspect -> must detect WindowsXpIso
+    let info = inspect_image(&xp_iso).unwrap();
+    assert_eq!(info.kind, ImageKind::WindowsXpIso);
+
+    // 2. Flash with default Auto options -> auto-selects MBR + Legacy BIOS NTLDR
+    let usb_path = dir.path().join("xp_usb.bin");
+    let mock = MockDevice::create("xp_usb", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+    let engine = FlashEngine::new(&backend);
+
+    let report = engine
+        .flash(
+            &xp_iso,
+            "xp_usb",
+            &FlashOptions {
+                target_system: TargetSystem::Auto,
+                ..FlashOptions::default()
+            },
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    assert_eq!(report.effective_mode, FlashMode::Iso);
+    assert_eq!(report.partition_scheme, Some(PartitionScheme::Mbr));
+    assert_eq!(report.bios_boot_target, BiosBootTarget::WindowsNtldr);
+
+    // 3. Verify Stage-2 VBR targets NTLDR
+    let mut raw = File::open(&usb_path).unwrap();
+    let mut mbr = [0u8; 512];
+    raw.read_exact(&mut mbr).unwrap();
+    assert_eq!(&mbr[..MBR_BOOT_CODE.len()], MBR_BOOT_CODE);
+    let start_lba = u32::from_le_bytes(mbr[454..458].try_into().unwrap()) as u64;
+    let sectors = u32::from_le_bytes(mbr[458..462].try_into().unwrap()) as u64;
+
+    let mut stage2 = [0u8; 512];
+    raw.seek(SeekFrom::Start((start_lba + 2) * 512)).unwrap();
+    raw.read_exact(&mut stage2).unwrap();
+    assert_eq!(
+        &stage2[STAGE2_TARGET_NAME_OFFSET..STAGE2_TARGET_NAME_OFFSET + 11],
+        b"NTLDR      "
+    );
+
+    // 4. Verify staged root files on FAT32
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Mbr,
+        sector_size: 512,
+        start_lba,
+        sector_count: sectors,
+        byte_offset: start_lba * 512,
+        byte_length: sectors * 512,
+    };
+    let mut handle = backend.open_rw(&mock.info).unwrap();
+    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let root = fat.root_dir();
+
+    let mut got_ntldr = Vec::new();
+    root.open_file("NTLDR").unwrap().read_to_end(&mut got_ntldr).unwrap();
+    assert_eq!(got_ntldr, setupldr);
+
+    let mut got_ntdetect = Vec::new();
+    root.open_file("NTDETECT.COM").unwrap().read_to_end(&mut got_ntdetect).unwrap();
+    assert_eq!(got_ntdetect, ntdetect);
+
+    let mut got_txtsetup = Vec::new();
+    root.open_file("TXTSETUP.SIF").unwrap().read_to_end(&mut got_txtsetup).unwrap();
+    assert_eq!(got_txtsetup, txtsetup);
 }

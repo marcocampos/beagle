@@ -6,9 +6,9 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
 
 - **`crates/beagle-core`** — Pure Rust library with zero terminal/UI coupling:
   - **Device discovery & safety guardrails** (`macOS` via `diskutil -plist` + `/dev/rdiskN` + `F_NOCACHE`; `Linux` via `/sys/block` + `/proc/mounts` + `umount2`/`BLKRRPART`; plus `MockBackend` for safe testing).
-  - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 10/11 UDF ISOs (including `>4 GiB install.wim`), and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
+  - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
-  - **Windows 10/11 bootable USB mode (zero external tools)** — Pure-Rust GPT/MBR partitioning, direct block-level FAT32 formatting (`fatfs` over a sector-aligned write-back cache), pure-Rust ISO9660/Joliet + UDF 1.02 reader, and pure-Rust WIM splitter (`install.wim` → `install.swm`, `install2.swm`, …) for 100% native UEFI Secure Boot compatibility on macOS and Linux.
+  - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 formatting (`fatfs` over a 32 KiB cluster-aligned LRU / 4 MiB burst write-back cache), pure-Rust ISO9660/Joliet + UDF 1.02 reader, Windows XP root staging, and pure-Rust WIM splitting (`install.wim` → `install.swm`, `install2.swm`, …).
 - **`crates/beagle-cli`** — Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, and `--json` / NDJSON output.
 - **`crates/beagle-ffi`** — C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding in future cross-platform GUIs (Swift, Qt/C++, Electron, Flutter, or Tauri).
 
@@ -29,8 +29,14 @@ cargo build --release
 # Flash a Linux hybrid ISO or .img.xz (auto-selects raw mode + SHA-256 verify)
 sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --eject
 
-# Flash a Windows 10/11 ISO (auto-selects GPT + FAT32 + UDF extract + WIM split)
+# Flash Windows 7/10/11 for pure UEFI (GPT + FAT32 + auto WIM split)
 sudo ./target/release/beagle flash Win11_24H2.iso /dev/disk4
+
+# Flash Windows 7/10/11 for Legacy BIOS + UEFI dual-boot (MBR + BOOTMGR VBR + UEFI)
+sudo ./target/release/beagle flash --bios Win7_Ultimate_x64.iso /dev/disk4
+
+# Flash Windows XP SP3 for Legacy BIOS (auto-selects MBR + NTLDR VBR + root staging)
+sudo ./target/release/beagle flash WinXP_SP3.iso /dev/disk4
 ```
 
 ## Running Tests

@@ -1,6 +1,7 @@
 use beagle_core::{
-    CancelToken, DeviceFilter, DeviceSafetyPolicy, FlashEngine, FlashMode, FlashOptions,
-    FlashStage, FnProgress, PartitionScheme, ProgressEvent, default_backend, inspect_image,
+    BiosBootTarget, CancelToken, DeviceFilter, DeviceSafetyPolicy, FlashEngine, FlashMode,
+    FlashOptions, FlashStage, FnProgress, PartitionScheme, ProgressEvent, TargetSystem,
+    default_backend, inspect_image,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -49,9 +50,15 @@ enum Commands {
         /// Flashing mode: auto, raw (DD), or iso (partition + FAT32 + extract/WIM-split)
         #[arg(long, value_enum, default_value_t = CliFlashMode::Auto)]
         mode: CliFlashMode,
-        /// Partition table scheme used in `iso` mode
-        #[arg(long, value_enum, default_value_t = CliPartitionScheme::Gpt)]
-        scheme: CliPartitionScheme,
+        /// Partition table scheme used in `iso` mode (defaults to GPT for UEFI or MBR for BIOS/WinXP)
+        #[arg(long, value_enum)]
+        scheme: Option<CliPartitionScheme>,
+        /// Target firmware system: auto, uefi (GPT), or bios (MBR + Legacy BIOS/UEFI dual-boot)
+        #[arg(long, value_enum, default_value_t = CliTargetSystem::Auto)]
+        target_system: CliTargetSystem,
+        /// Shorthand for `--target-system bios` (MBR + Legacy BIOS bootcode)
+        #[arg(long)]
+        bios: bool,
         /// Custom FAT32 volume label (up to 11 ASCII chars) used in `iso` mode
         #[arg(long)]
         label: Option<String>,
@@ -83,6 +90,23 @@ impl From<CliFlashMode> for FlashMode {
             CliFlashMode::Auto => FlashMode::Auto,
             CliFlashMode::Raw => FlashMode::Raw,
             CliFlashMode::Iso => FlashMode::Iso,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTargetSystem {
+    Auto,
+    Uefi,
+    Bios,
+}
+
+impl From<CliTargetSystem> for TargetSystem {
+    fn from(value: CliTargetSystem) -> Self {
+        match value {
+            CliTargetSystem::Auto => TargetSystem::Auto,
+            CliTargetSystem::Uefi => TargetSystem::Uefi,
+            CliTargetSystem::Bios => TargetSystem::Bios,
         }
     }
 }
@@ -245,6 +269,8 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             target,
             mode,
             scheme,
+            target_system,
+            bios,
             label,
             no_verify,
             eject,
@@ -278,9 +304,16 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 }
             }
 
+            let effective_target = if bios {
+                TargetSystem::Bios
+            } else {
+                target_system.into()
+            };
+
             let options = FlashOptions {
                 mode: mode.into(),
-                partition_scheme: scheme.into(),
+                partition_scheme: scheme.map(Into::into),
+                target_system: effective_target,
                 volume_label: label,
                 verify: !no_verify,
                 eject,
@@ -377,11 +410,17 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
+                let extra = match (report.partition_scheme, report.bios_boot_target) {
+                    (Some(sch), BiosBootTarget::None) => format!(" [{sch:?}]"),
+                    (Some(sch), tgt) => format!(" [{sch:?}, Legacy BIOS: {tgt:?}]"),
+                    _ => String::new(),
+                };
                 println!(
-                    "Done in {:.2}s — wrote {} ({:?} mode){}",
+                    "Done in {:.2}s — wrote {} ({:?} mode){}{}",
                     report.elapsed_ms as f64 / 1000.0,
                     format_bytes(report.bytes_written),
                     report.effective_mode,
+                    extra,
                     if report.verified { " [verified]" } else { "" }
                 );
                 if let Some(hash) = report.sha256 {
