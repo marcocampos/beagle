@@ -323,9 +323,9 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                                 None => ProgressBar::new_spinner(),
                             };
                             let template = if bytes_total.is_some() {
-                                "{prefix:>10} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
+                                "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}"
                             } else {
-                                "{prefix:>10} {spinner} {bytes} ({bytes_per_sec})"
+                                "{prefix:>10} {spinner} {bytes} ({bytes_per_sec}) {msg}"
                             };
                             pb.set_style(
                                 ProgressStyle::with_template(template)
@@ -352,24 +352,17 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                         files_done,
                         files_total,
                     } => {
-                        let pb = guard.get_or_insert_with(|| {
-                            let pb = ProgressBar::new(files_total as u64);
-                            pb.set_style(
-                                ProgressStyle::with_template(
-                                    "{prefix:>10} [{bar:35.green/blue}] {pos}/{len} {msg}",
-                                )
-                                .unwrap()
-                                .progress_chars("=> "),
-                            );
-                            pb
-                        });
-                        pb.set_prefix("Extract");
-                        pb.set_length(files_total as u64);
-                        pb.set_position(files_done as u64);
-                        pb.set_message(path);
+                        let msg = format!("[{files_done}/{files_total}] {path}");
+                        if let Some(pb) = guard.as_ref() {
+                            pb.set_message(msg);
+                        }
                     }
                     ProgressEvent::Warning { message } => {
-                        eprintln!("⚠ {message}");
+                        if let Some(pb) = guard.as_ref() {
+                            pb.println(format!("⚠ {message}"));
+                        } else {
+                            eprintln!("⚠ {message}");
+                        }
                     }
                 }
             });

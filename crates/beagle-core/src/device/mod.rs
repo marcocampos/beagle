@@ -301,8 +301,36 @@ impl DeviceHandle for FileDeviceHandle {
 
     fn sync_all_data(&mut self) -> Result<()> {
         self.file.flush()?;
-        self.file.sync_all()?;
-        Ok(())
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            // `_IO('d', 22)` from macOS `<sys/disk.h>`: flush device write cache on raw disks.
+            const DKIOCSYNCHRONIZECACHE: libc::c_ulong = 0x2000_6416;
+
+            if let Err(err) = self.file.sync_all() {
+                let raw_err = err.raw_os_error();
+                if matches!(
+                    raw_err,
+                    Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::ENOTSUP)
+                ) {
+                    // Raw character devices (`/dev/rdiskN`) reject `F_FULLFSYNC` with ENOTTY.
+                    // Issue `DKIOCSYNCHRONIZECACHE` (best-effort) + `fsync` fallback.
+                    let fd = self.file.as_raw_fd();
+                    let _ = unsafe { libc::ioctl(fd, DKIOCSYNCHRONIZECACHE) };
+                    let _ = unsafe { libc::fsync(fd) };
+                } else {
+                    return Err(BeagleError::Io(err));
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.file.sync_all()?;
+            Ok(())
+        }
     }
 }
 
