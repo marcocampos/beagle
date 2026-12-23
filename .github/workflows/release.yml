@@ -20,7 +20,7 @@ env:
 jobs:
   build-macos:
     name: Package macOS (arm64 + x86_64 + Universal DMG)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
