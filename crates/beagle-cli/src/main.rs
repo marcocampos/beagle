@@ -1,7 +1,8 @@
+use beagle_core::device::MockBackend;
 use beagle_core::{
-    BiosBootTarget, CancelToken, DeviceFilter, DeviceSafetyPolicy, FlashEngine, FlashMode,
-    FlashOptions, FlashStage, FnProgress, PartitionScheme, ProgressEvent, TargetSystem,
-    default_backend, inspect_image,
+    BiosBootTarget, CancelToken, DeviceBackend, DeviceFilter, DeviceSafetyPolicy, FlashEngine,
+    FlashMode, FlashOptions, FlashStage, FnProgress, MockDevice, PartitionScheme, ProgressEvent,
+    TargetSystem, default_backend, inspect_image,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -74,6 +75,9 @@ enum Commands {
         /// Allow flashing non-removable/virtual devices (DANGEROUS; still blocks OS root mounts)
         #[arg(long)]
         allow_unsafe: bool,
+        /// Flash into a file-backed virtual USB image of SIZE_MIB MiB (for VM/QEMU testing; no root needed)
+        #[arg(long)]
+        virtual_size: Option<u64>,
     },
 }
 
@@ -276,15 +280,23 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             eject,
             yes,
             allow_unsafe,
+            virtual_size,
         } => {
-            let backend = default_backend();
-            let device = backend.resolve_device(&target)?;
+            let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
+                if let Some(size_mib) = virtual_size {
+                    let bytes = size_mib.saturating_mul(1024 * 1024);
+                    let mock = MockDevice::create("virtual0", &target, bytes)?;
+                    (Box::new(MockBackend::new(vec![mock])), "virtual0".to_string())
+                } else {
+                    (default_backend(), target.clone())
+                };
+            let device = backend.resolve_device(&resolved_target)?;
             let safety = DeviceSafetyPolicy {
                 allow_unsafe_target: allow_unsafe,
             };
             safety.validate_target(&device)?;
 
-            if !yes && !cli.json {
+            if !yes && !cli.json && virtual_size.is_none() {
                 println!("WARNING: ALL DATA ON THE TARGET DEVICE WILL BE PERMANENTLY ERASED!");
                 println!("  Source image:  {}", image.display());
                 println!(
@@ -401,7 +413,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             });
 
             let engine = FlashEngine::new(backend.as_ref());
-            let report = engine.flash(&image, &target, &options, &reporter, &cancel)?;
+            let report = engine.flash(&image, &resolved_target, &options, &reporter, &cancel)?;
 
             if let Some(pb) = bar_slot.lock().unwrap().take() {
                 pb.finish_and_clear();

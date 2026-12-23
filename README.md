@@ -41,8 +41,20 @@ sudo ./target/release/beagle flash WinXP_SP3.iso /dev/disk4
 
 ## Running Tests
 
-All integration tests run safely against file-backed `MockDevice` images without touching real disks:
+All unit and integration tests run safely against file-backed `MockDevice` images without touching real disks:
 
 ```bash
 cargo test --workspace
+```
+
+### Automated QEMU Boot Testing (BIOS & UEFI)
+
+With `qemu` installed (`brew install qemu` on macOS or `apt install qemu-system-x86 ovmf` on Linux), you can flash any ISO to a virtual USB `.img` (`--virtual-size`) and boot-test it headless with VGA screenshots and firmware debug logs:
+
+```bash
+# Legacy BIOS test (SeaBIOS + virtual USB storage)
+python3 scripts/boot_test.py --iso Win7_x64.iso --firmware bios --bios-flag --size-mib 4096 --out-dir /tmp/beagle-win7
+
+# UEFI test (EDK2/OVMF x86_64 + virtual USB storage)
+python3 scripts/boot_test.py --iso Win11_25H2.iso --firmware uefi --size-mib 8192 --out-dir /tmp/beagle-win11
 ```
