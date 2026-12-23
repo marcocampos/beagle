@@ -1,8 +1,9 @@
 use beagle_core::device::MockBackend;
 use beagle_core::{
-    BiosBootTarget, CancelToken, DeviceBackend, DeviceFilter, DeviceSafetyPolicy, FlashEngine,
-    FlashMode, FlashOptions, FlashStage, FnProgress, IsoFilesystem, MockDevice, PartitionScheme,
-    ProgressEvent, TargetSystem, WindowsUnattendOptions, default_backend, inspect_image,
+    BiosBootTarget, CancelToken, DeviceBackend, DeviceEvent, DeviceFilter, DeviceSafetyPolicy,
+    DiskCheckMode, DiskCheckOptions, DiskChecker, FlashEngine, FlashMode, FlashOptions,
+    FlashStage, FnProgress, IsoFilesystem, MockDevice, PartitionScheme, ProgressEvent,
+    TargetSystem, WindowsUnattendOptions, default_backend, inspect_image,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -103,6 +104,38 @@ enum Commands {
         #[arg(long)]
         win_defaults: bool,
     },
+    /// Test a USB drive for counterfeit/fake capacity or bad flash blocks (DESTRUCTIVE)
+    Check {
+        /// Target whole block device (e.g., /dev/disk4 on macOS, /dev/sdb on Linux)
+        target: String,
+        /// Check mode: quick (fast fake-capacity/wrap-around probe) or full (100% surface bad-block scan)
+        #[arg(long, value_enum, default_value_t = CliCheckMode::Quick)]
+        mode: CliCheckMode,
+        /// Number of read/write passes (1..=4) when `--mode full` is selected
+        #[arg(long, default_value_t = 1)]
+        passes: u8,
+        /// Skip interactive destructive-write confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Allow checking non-removable/virtual devices (DANGEROUS; still blocks OS root mounts)
+        #[arg(long)]
+        allow_unsafe: bool,
+        /// Test a file-backed virtual USB image of SIZE_MIB MiB (safe dry run; no root needed)
+        #[arg(long)]
+        virtual_size: Option<u64>,
+    },
+    /// Watch for real-time USB/block device plug and unplug events
+    Watch {
+        /// Include internal/system and virtual disks
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCheckMode {
+    Quick,
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -509,6 +542,202 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 }
             }
             Ok(())
+        }
+
+        Commands::Check {
+            target,
+            mode,
+            passes,
+            yes,
+            allow_unsafe,
+            virtual_size,
+        } => {
+            let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
+                if let Some(size_mib) = virtual_size {
+                    let bytes = size_mib.saturating_mul(1024 * 1024);
+                    let mock = MockDevice::create("virtual0", &target, bytes)?;
+                    (Box::new(MockBackend::new(vec![mock])), "virtual0".to_string())
+                } else {
+                    (default_backend(), target.clone())
+                };
+            let device = backend.resolve_device(&resolved_target)?;
+            let safety = DeviceSafetyPolicy {
+                allow_unsafe_target: allow_unsafe,
+            };
+            safety.validate_target(&device)?;
+
+            if !yes && !cli.json && virtual_size.is_none() {
+                println!("WARNING: DISK CHECK WRITES TEST PATTERNS AND ERASES DATA ON TARGET!");
+                println!(
+                    "  Target device: {} ({}, {}, {})",
+                    device.device_path.display(),
+                    device.name,
+                    format_bytes(device.size_bytes),
+                    device.bus_type
+                );
+                print!("Type 'yes' to continue: ");
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                if input.trim() != "yes" {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+
+            let check_mode = match mode {
+                CliCheckMode::Quick => DiskCheckMode::QuickFakeCapacity,
+                CliCheckMode::Full => DiskCheckMode::FullBadBlocks {
+                    passes: passes.clamp(1, 4),
+                },
+            };
+            let opts = DiskCheckOptions {
+                mode: check_mode,
+                safety,
+            };
+
+            let cancel = CancelToken::new();
+            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
+            let reporter = FnProgress(|event: ProgressEvent| {
+                if cli.json {
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        println!("{line}");
+                    }
+                    return;
+                }
+                let mut guard = bar_slot.lock().unwrap();
+                match event {
+                    ProgressEvent::StageChanged { stage, message } => {
+                        if let Some(pb) = guard.take() {
+                            pb.finish_and_clear();
+                        }
+                        if stage == FlashStage::Completed {
+                            println!("✓ {message}");
+                        } else {
+                            println!("→ {message}");
+                        }
+                    }
+                    ProgressEvent::BytesProgress {
+                        stage,
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    } => {
+                        let pb = guard.get_or_insert_with(|| {
+                            let bar = match bytes_total {
+                                Some(total) => ProgressBar::new(total),
+                                None => ProgressBar::new_spinner(),
+                            };
+                            bar.set_style(
+                                ProgressStyle::with_template(
+                                    "{prefix:>10.cyan.bold} [{bar:35.green/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+                                )
+                                .unwrap()
+                                .progress_chars("=> "),
+                            );
+                            bar
+                        });
+                        pb.set_prefix(match stage {
+                            FlashStage::Writing => "Writing",
+                            FlashStage::Verifying => "Verifying",
+                            _ => "Checking",
+                        });
+                        if let Some(total) = bytes_total {
+                            pb.set_length(total);
+                        }
+                        pb.set_position(bytes_done);
+                    }
+                    ProgressEvent::Warning { message } => {
+                        if let Some(pb) = guard.as_ref() {
+                            pb.println(format!("⚠ {message}"));
+                        } else {
+                            eprintln!("⚠ {message}");
+                        }
+                    }
+                    ProgressEvent::FileProgress { .. } => {}
+                }
+            });
+
+            let report = DiskChecker::new(backend.as_ref()).check(
+                &resolved_target,
+                &opts,
+                &reporter,
+                &cancel,
+            )?;
+
+            if let Some(pb) = bar_slot.lock().unwrap().take() {
+                pb.finish_and_clear();
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Result: {} in {:.2}s — tested {} ({} blocks)",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.elapsed_ms as f64 / 1000.0,
+                    format_bytes(report.bytes_tested),
+                    report.blocks_tested
+                );
+                println!(
+                    "Speed:  write {:.1} MiB/s | read {:.1} MiB/s",
+                    report.write_mb_per_sec, report.read_mb_per_sec
+                );
+                if report.fake_capacity_detected {
+                    println!(
+                        "⚠ Fake capacity detected (wrap-around: {})",
+                        report.wrap_around_detected
+                    );
+                    if let Some(real) = report.estimated_real_bytes {
+                        println!("  Estimated usable capacity: {}", format_bytes(real));
+                    }
+                }
+                if report.bad_block_count > 0 {
+                    println!("Bad blocks: {}", report.bad_block_count);
+                    for rec in report.bad_blocks.iter().take(10) {
+                        println!(
+                            "  pass {} @ offset 0x{:012x}: {:?}",
+                            rec.pass, rec.offset_bytes, rec.kind
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Watch { all } => {
+            let backend = default_backend();
+            let filter = if all {
+                DeviceFilter::all()
+            } else {
+                DeviceFilter::removable_only()
+            };
+            if !cli.json {
+                println!("Watching for block device events (Ctrl+C to stop)...");
+            }
+            let cancel = CancelToken::new();
+            backend.watch_devices(&filter, &cancel, &mut |ev| {
+                if cli.json {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        println!("{line}");
+                    }
+                } else {
+                    match ev {
+                        DeviceEvent::Added { device } => {
+                            println!(
+                                "+ ADDED   {} ({}, {}, {})",
+                                device.device_path.display(),
+                                device.name,
+                                format_bytes(device.size_bytes),
+                                device.bus_type
+                            );
+                        }
+                        DeviceEvent::Removed { device_path, .. } => {
+                            println!("- REMOVED {}", device_path.display());
+                        }
+                    }
+                }
+            })
         }
     }
 }

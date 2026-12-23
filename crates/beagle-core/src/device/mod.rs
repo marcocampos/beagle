@@ -7,9 +7,24 @@ use std::path::{Path, PathBuf};
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_iokit;
 pub mod mock;
 
 pub use mock::{MockBackend, MockDevice};
+
+/// Real-time hotplug event emitted by [`DeviceBackend::watch_devices`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DeviceEvent {
+    Added {
+        device: BlockDevice,
+    },
+    Removed {
+        id: String,
+        device_path: PathBuf,
+    },
+}
 
 /// Hardware transport bus for a block device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +248,44 @@ pub trait DeviceBackend: Send + Sync {
     fn open_ro(&self, device: &BlockDevice) -> Result<Box<dyn DeviceHandle>>;
     fn reread_partitions(&self, device: &BlockDevice) -> Result<()>;
     fn eject(&self, device: &BlockDevice) -> Result<()>;
+
+    /// Watches for device plug/unplug events until `cancel` is triggered.
+    ///
+    /// Native backends (e.g., macOS DiskArbitration) override this with event-driven OS callbacks;
+    /// the default implementation performs a lightweight diff-poll every 500 ms.
+    fn watch_devices(
+        &self,
+        filter: &DeviceFilter,
+        cancel: &crate::progress::CancelToken,
+        on_event: &mut dyn FnMut(DeviceEvent),
+    ) -> Result<()> {
+        let mut known: std::collections::HashMap<String, BlockDevice> =
+            std::collections::HashMap::new();
+        while !cancel.is_cancelled() {
+            let current = self.list_devices(filter)?;
+            let mut next_ids = std::collections::HashSet::with_capacity(current.len());
+            for dev in current {
+                next_ids.insert(dev.id.clone());
+                if !known.contains_key(&dev.id) {
+                    on_event(DeviceEvent::Added {
+                        device: dev.clone(),
+                    });
+                    known.insert(dev.id.clone(), dev);
+                }
+            }
+            let removed: Vec<(String, PathBuf)> = known
+                .iter()
+                .filter(|(id, _)| !next_ids.contains(*id))
+                .map(|(id, d)| (id.clone(), d.device_path.clone()))
+                .collect();
+            for (id, device_path) in removed {
+                known.remove(&id);
+                on_event(DeviceEvent::Removed { id, device_path });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        Ok(())
+    }
 }
 
 /// Returns the native platform `DeviceBackend` for the current OS.

@@ -5,7 +5,8 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
 ## Workspace Layout
 
 - **`crates/beagle-core`** — Pure Rust library with zero terminal/UI coupling:
-  - **Device discovery & safety guardrails** (`macOS` via `diskutil -plist` + `/dev/rdiskN` + `F_NOCACHE`; `Linux` via `/sys/block` + `/proc/mounts` + `umount2`/`BLKRRPART`/`BLKFLSBUF`; plus `MockBackend` for safe testing).
+  - **Device discovery, hotplug & safety guardrails** (`macOS` natively via `IOKit` + `DiskArbitration` + `getfsstat` in ~9 ms with real-time hotplug callbacks + `/dev/rdiskN` + `F_NOCACHE`, with `diskutil` fallback; `Linux` via `/sys/block` + `/proc/mounts` + `umount2`/`BLKRRPART`/`BLKFLSBUF`; plus `MockBackend` for safe testing).
+  - **USB bad-block & fake-capacity diagnostics** — Fast power-of-2 boundary & wrap-around fake-drive detector (`beagle check --mode quick`) plus multi-pass 100% surface bad-block scanner (`beagle check --mode full --passes 1..4`) with read/write throughput metrics.
   - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
   - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB UEFI ESP** dual-partition mode (with Beagle's 9 KiB `#![no_std]` pure-Rust UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …) and XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
@@ -48,6 +49,13 @@ sudo ./target/release/beagle flash --bios Win7_Ultimate_x64.iso /dev/disk4
 
 # Flash Windows XP SP3 for Legacy BIOS (auto-selects MBR + NTLDR VBR + root staging)
 sudo ./target/release/beagle flash WinXP_SP3.iso /dev/disk4
+
+# Check a USB drive for counterfeit/fake capacity (quick) or bad flash blocks (full)
+sudo ./target/release/beagle check /dev/disk4 --mode quick
+sudo ./target/release/beagle check /dev/disk4 --mode full --passes 2
+
+# Watch for real-time USB plug/unplug events (native DiskArbitration on macOS)
+./target/release/beagle watch
 ```
 
 ## Running Tests

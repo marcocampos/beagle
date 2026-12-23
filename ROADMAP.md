@@ -19,12 +19,10 @@ A backlog of proposed features and enhancements to build on top of the current `
   - Create minimal Legacy BIOS FreeDOS USB sticks for motherboard/firmware flashing tools.
 
 ## 3. Verification, Diagnostics & Platform Hardening
-- [x] **ISO-Mode File Verification** — Implemented full read-back SHA-256 verification of all extracted/generated/staged files and `.swm` split WIM parts on the target FAT32 volume (enabled by default; `--no-verify` to opt out).
-- [ ] **USB Bad-Block / Fake-Capacity Check**
-  - Optional read/write pattern verification pass to detect counterfeit or failing flash drives before flashing.
-- [ ] **Direct macOS IOKit / DiskArbitration Backend (Optional)**
-  - Replace `diskutil` CLI calls with native IOKit/DiskArbitration bindings for faster device hotplug events in GUI apps.
-- [x] **Linux Cross-Compilation & CI Pipeline** — Verified `x86_64-unknown-linux-gnu` compilation and clippy cleanliness (plus `BLKFLSBUF` cache invalidation in `LinuxBackend::open_ro`), and added `.github/workflows/ci.yml` covering macOS & Linux clippy, tests, release builds, and C FFI header checks.
+- [x] **ISO-Mode File Verification** — Implemented full read-back SHA-256 verification of all extracted/generated/staged files and `.swm` split WIM parts on the target FAT32/exFAT volume (enabled by default; `--no-verify` to opt out).
+- [x] **USB Bad-Block / Fake-Capacity Check** — Implemented `DiskChecker` (`diagnostics.rs`) and `beagle check` CLI supporting both quick fake-capacity / wrap-around probes (`--mode quick`) and multi-pass full-surface bad-block scans (`--mode full --passes 1..4`) with read/write MiB/s reporting.
+- [x] **Direct macOS IOKit / DiskArbitration Backend** — Implemented native zero-dependency `CoreFoundation`/`IOKit`/`DiskArbitration` + `getfsstat` enumeration (~9 ms, 50–80x faster than `diskutil`), native `DADiskUnmount`/`DADiskEject`, and real-time `DARegisterDiskAppearedCallback`/`Disappeared` hotplug watcher (`DeviceBackend::watch_devices` + `beagle watch`), with graceful `diskutil` fallback.
+- [x] **Linux Cross-Compilation & CI Pipeline** — Verified `x86_64-unknown-linux-gnu` compilation and clippy cleanliness (plus `BLKFLSBUF` cache invalidation in `LinuxBackend::open_ro`), and added `.github/workflows/ci.yml` covering macOS & Linux clippy, tests, release builds, UEFI chainloader builds, and C FFI header checks.
 
 ## 4. Cross-Platform GUI & Distribution
 - [ ] **Cross-Platform Desktop GUI**

@@ -1565,3 +1565,279 @@ fn exfat_dual_partition_flash_verify_and_corruption_detection() {
     .unwrap_err();
     assert!(matches!(err, BeagleError::VerificationFailed { .. }));
 }
+
+#[test]
+fn disk_check_quick_and_full_pass_on_healthy_device() {
+    use beagle_core::{DiskCheckMode, DiskCheckOptions, DiskChecker};
+
+    let dir = TempDir::new().unwrap();
+    let usb_path = dir.path().join("healthy_usb.bin");
+    let mock = MockDevice::create("usb_ok", &usb_path, 16 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock]);
+    let checker = DiskChecker::new(&backend);
+
+    // Quick fake-capacity probe
+    let quick = checker
+        .check(
+            "usb_ok",
+            &DiskCheckOptions {
+                mode: DiskCheckMode::QuickFakeCapacity,
+                ..Default::default()
+            },
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(quick.passed);
+    assert!(!quick.fake_capacity_detected);
+    assert!(!quick.wrap_around_detected);
+    assert_eq!(quick.bad_block_count, 0);
+    assert!(quick.blocks_tested >= 64);
+
+    // Full 2-pass bad-block scan
+    let full = checker
+        .check(
+            "usb_ok",
+            &DiskCheckOptions {
+                mode: DiskCheckMode::FullBadBlocks { passes: 2 },
+                ..Default::default()
+            },
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(full.passed);
+    assert_eq!(full.bad_block_count, 0);
+    assert_eq!(full.bytes_tested, 2 * 16 * 1024 * 1024);
+}
+
+#[test]
+fn disk_check_detects_counterfeit_wrap_around_and_silent_drop_and_bit_flip() {
+    use beagle_core::device::{BlockDevice, BusType, DeviceFilter, DeviceHandle};
+    use beagle_core::{BadBlockKind, DiskCheckMode, DiskCheckOptions, DiskChecker};
+    use std::sync::{Arc, Mutex};
+
+    enum FaultModel {
+        /// Counterfeit flash controller wrapping writes modulo `real_size`.
+        WrapAround { real_size: usize },
+        /// Counterfeit flash controller silently discarding writes at or past `real_size`.
+        SilentDrop { real_size: usize },
+        /// Healthy storage with a single flipped bit at `corrupt_byte_offset` on read.
+        SingleBitFlip { corrupt_byte_offset: usize },
+    }
+
+    struct FaultyHandle {
+        mem: Arc<Mutex<Vec<u8>>>,
+        reported_size: u64,
+        pos: u64,
+        fault: Arc<FaultModel>,
+    }
+
+    impl Read for FaultyHandle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mem = self.mem.lock().unwrap();
+            let avail = self.reported_size.saturating_sub(self.pos) as usize;
+            let n = buf.len().min(avail);
+            match &*self.fault {
+                FaultModel::WrapAround { real_size } => {
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        let idx = (self.pos as usize + i) % *real_size;
+                        *slot = mem[idx];
+                    }
+                }
+                FaultModel::SilentDrop { real_size } => {
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        let off = self.pos as usize + i;
+                        *slot = if off < *real_size { mem[off] } else { 0 };
+                    }
+                }
+                FaultModel::SingleBitFlip { corrupt_byte_offset } => {
+                    let start = self.pos as usize;
+                    buf[..n].copy_from_slice(&mem[start..start + n]);
+                    if *corrupt_byte_offset >= start && *corrupt_byte_offset < start + n {
+                        buf[*corrupt_byte_offset - start] ^= 0x01;
+                    }
+                }
+            }
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Write for FaultyHandle {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut mem = self.mem.lock().unwrap();
+            let avail = self.reported_size.saturating_sub(self.pos) as usize;
+            let n = buf.len().min(avail);
+            match &*self.fault {
+                FaultModel::WrapAround { real_size } => {
+                    for (i, &b) in buf[..n].iter().enumerate() {
+                        let idx = (self.pos as usize + i) % *real_size;
+                        mem[idx] = b;
+                    }
+                }
+                FaultModel::SilentDrop { real_size } => {
+                    for (i, &b) in buf[..n].iter().enumerate() {
+                        let off = self.pos as usize + i;
+                        if off < *real_size {
+                            mem[off] = b;
+                        }
+                    }
+                }
+                FaultModel::SingleBitFlip { .. } => {
+                    let start = self.pos as usize;
+                    mem[start..start + n].copy_from_slice(&buf[..n]);
+                }
+            }
+            self.pos += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for FaultyHandle {
+        fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+            let next = match style {
+                SeekFrom::Start(p) => p as i64,
+                SeekFrom::Current(d) => self.pos as i64 + d,
+                SeekFrom::End(d) => self.reported_size as i64 + d,
+            };
+            self.pos = next.max(0) as u64;
+            Ok(self.pos)
+        }
+    }
+
+    impl DeviceHandle for FaultyHandle {
+        fn size_bytes(&self) -> u64 {
+            self.reported_size
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn sync_all_data(&mut self) -> beagle_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FaultyBackend {
+        dev: BlockDevice,
+        mem: Arc<Mutex<Vec<u8>>>,
+        fault: Arc<FaultModel>,
+    }
+
+    impl DeviceBackend for FaultyBackend {
+        fn list_devices(&self, filter: &DeviceFilter) -> beagle_core::Result<Vec<BlockDevice>> {
+            if filter.matches(&self.dev) {
+                Ok(vec![self.dev.clone()])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn unmount(&self, _: &BlockDevice) -> beagle_core::Result<()> {
+            Ok(())
+        }
+        fn open_rw(&self, _: &BlockDevice) -> beagle_core::Result<Box<dyn DeviceHandle>> {
+            Ok(Box::new(FaultyHandle {
+                mem: Arc::clone(&self.mem),
+                reported_size: self.dev.size_bytes,
+                pos: 0,
+                fault: Arc::clone(&self.fault),
+            }))
+        }
+        fn open_ro(&self, _: &BlockDevice) -> beagle_core::Result<Box<dyn DeviceHandle>> {
+            self.open_rw(&self.dev)
+        }
+        fn reread_partitions(&self, _: &BlockDevice) -> beagle_core::Result<()> {
+            Ok(())
+        }
+        fn eject(&self, _: &BlockDevice) -> beagle_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_dev = |size: u64| BlockDevice {
+        id: "fake0".into(),
+        device_path: PathBuf::from("/dev/fake0"),
+        raw_path: PathBuf::from("/dev/rfake0"),
+        name: "Counterfeit USB".into(),
+        size_bytes: size,
+        sector_size: 512,
+        bus_type: BusType::Usb,
+        is_removable: true,
+        is_system: false,
+        is_read_only: false,
+        is_virtual: false,
+        mount_points: Vec::new(),
+    };
+
+    // 1. Wrap-around fake drive: reports 32 MiB, actually wraps at 8 MiB
+    let wrap_backend = FaultyBackend {
+        dev: make_dev(32 * 1024 * 1024),
+        mem: Arc::new(Mutex::new(vec![0u8; 8 * 1024 * 1024])),
+        fault: Arc::new(FaultModel::WrapAround {
+            real_size: 8 * 1024 * 1024,
+        }),
+    };
+    let wrap_rep = DiskChecker::new(&wrap_backend)
+        .check(
+            "fake0",
+            &DiskCheckOptions::default(),
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(!wrap_rep.passed);
+    assert!(wrap_rep.fake_capacity_detected);
+    assert!(wrap_rep.wrap_around_detected);
+    assert!(wrap_rep
+        .bad_blocks
+        .iter()
+        .any(|b| matches!(b.kind, BadBlockKind::WrapAround { .. })));
+
+    // 2. Silent-drop fake drive: reports 32 MiB, drops writes past 4 MiB
+    let drop_backend = FaultyBackend {
+        dev: make_dev(32 * 1024 * 1024),
+        mem: Arc::new(Mutex::new(vec![0u8; 4 * 1024 * 1024])),
+        fault: Arc::new(FaultModel::SilentDrop {
+            real_size: 4 * 1024 * 1024,
+        }),
+    };
+    let drop_rep = DiskChecker::new(&drop_backend)
+        .check(
+            "fake0",
+            &DiskCheckOptions::default(),
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(!drop_rep.passed);
+    assert!(drop_rep.fake_capacity_detected);
+    assert!(!drop_rep.wrap_around_detected);
+    assert_eq!(drop_rep.estimated_real_bytes, Some(4 * 1024 * 1024));
+
+    // 3. Single-bit NAND corruption in full scan
+    let flip_backend = FaultyBackend {
+        dev: make_dev(4 * 1024 * 1024),
+        mem: Arc::new(Mutex::new(vec![0u8; 4 * 1024 * 1024])),
+        fault: Arc::new(FaultModel::SingleBitFlip {
+            corrupt_byte_offset: 2 * 1024 * 1024 + 512,
+        }),
+    };
+    let flip_rep = DiskChecker::new(&flip_backend)
+        .check(
+            "fake0",
+            &DiskCheckOptions {
+                mode: DiskCheckMode::FullBadBlocks { passes: 1 },
+                ..Default::default()
+            },
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(!flip_rep.passed);
+    assert_eq!(flip_rep.bad_block_count, 1);
+    assert_eq!(flip_rep.bad_blocks[0].offset_bytes, 2 * 1024 * 1024);
+    assert_eq!(flip_rep.bad_blocks[0].kind, BadBlockKind::BitCorruption);
+}

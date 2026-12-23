@@ -1,7 +1,9 @@
+use super::macos_iokit;
 use super::{
-    BlockDevice, BusType, DeviceBackend, DeviceFilter, DeviceHandle, FileDeviceHandle,
-    is_critical_mount, map_open_error,
+    BlockDevice, BusType, DeviceBackend, DeviceEvent, DeviceFilter, DeviceHandle,
+    FileDeviceHandle, is_critical_mount, map_open_error,
 };
+use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
 use plist::Value;
 use std::collections::{HashMap, HashSet};
@@ -234,7 +236,7 @@ impl MacOsBackend {
     }
 }
 
-fn parent_whole_disk(identifier: &str) -> Option<String> {
+pub(crate) fn parent_whole_disk(identifier: &str) -> Option<String> {
     // e.g. "disk0s2" -> "disk0", "disk12s1" -> "disk12"
     if !identifier.starts_with("disk") {
         return None;
@@ -256,6 +258,12 @@ fn enable_nocache(file: &std::fs::File) {
 
 impl DeviceBackend for MacOsBackend {
     fn list_devices(&self, filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
+        // Prefer direct native IOKit + DiskArbitration + getfsstat (zero subprocesses);
+        // fall back cleanly to `diskutil -plist` if DiskArbitration is unavailable.
+        if let Ok(devs) = macos_iokit::list_devices_native(filter) {
+            return Ok(devs);
+        }
+
         let list_plist = Self::run_diskutil_plist(&["list", "-plist"])?;
         let mounts_map = Self::collect_disk_mounts(&list_plist);
 
@@ -284,6 +292,9 @@ impl DeviceBackend for MacOsBackend {
     }
 
     fn unmount(&self, device: &BlockDevice) -> Result<()> {
+        if macos_iokit::unmount_native(device).is_ok() {
+            return Ok(());
+        }
         let output = Command::new("/usr/sbin/diskutil")
             .args([
                 "unmountDisk",
@@ -344,6 +355,9 @@ impl DeviceBackend for MacOsBackend {
     }
 
     fn eject(&self, device: &BlockDevice) -> Result<()> {
+        if macos_iokit::eject_native(device).is_ok() {
+            return Ok(());
+        }
         let output = Command::new("/usr/sbin/diskutil")
             .args(["eject", &device.device_path.to_string_lossy()])
             .output()
@@ -360,5 +374,14 @@ impl DeviceBackend for MacOsBackend {
             });
         }
         Ok(())
+    }
+
+    fn watch_devices(
+        &self,
+        filter: &DeviceFilter,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(DeviceEvent),
+    ) -> Result<()> {
+        macos_iokit::watch_devices_native(filter, cancel, on_event)
     }
 }

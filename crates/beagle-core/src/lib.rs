@@ -1,4 +1,5 @@
 pub mod device;
+pub mod diagnostics;
 pub mod error;
 pub mod flash;
 pub mod image;
@@ -7,8 +8,11 @@ pub mod progress;
 pub mod windows;
 
 pub use device::{
-    BlockDevice, BusType, DeviceBackend, DeviceFilter, DeviceSafetyPolicy, MockDevice,
-    default_backend,
+    BlockDevice, BusType, DeviceBackend, DeviceEvent, DeviceFilter, DeviceSafetyPolicy,
+    MockDevice, default_backend,
+};
+pub use diagnostics::{
+    BadBlockKind, BadBlockRecord, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker,
 };
 pub use error::{BeagleError, Result};
 pub use flash::{FlashEngine, FlashMode, FlashOptions, FlashReport, TargetSystem};
