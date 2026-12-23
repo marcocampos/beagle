@@ -4,6 +4,7 @@ members = [
     "crates/beagle-core",
     "crates/beagle-cli",
     "crates/beagle-ffi",
+    "crates/beagle-gui",
 ]
 
 [workspace.package]

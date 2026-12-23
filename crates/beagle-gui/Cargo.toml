@@ -1,0 +1,18 @@
+[package]
+name = "beagle-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Rufus-style native Rust GUI for Beagle (macOS & Linux)"
+
+[[bin]]
+name = "beagle-gui"
+path = "src/main.rs"
+
+[dependencies]
+beagle-core = { path = "../beagle-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+libc.workspace = true
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+serde_json.workspace = true
+uuid.workspace = true

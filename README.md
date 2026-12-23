@@ -12,14 +12,18 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
   - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB UEFI ESP** dual-partition mode (with Beagle's 9 KiB `#![no_std]` pure-Rust UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …) and XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
 - **`crates/beagle-cli`** — Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, and `--json` / NDJSON output.
-- **`crates/beagle-ffi`** — C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding in future cross-platform GUIs (Swift, Qt/C++, Electron, Flutter, or Tauri).
+- **`crates/beagle-gui`** — Native pure-Rust Rufus-style desktop GUI (`beagle-gui`, built on `eframe`/`egui` + `rfd`) with live USB hotplug detection, drag-and-drop image inspection, Flash/Check/FreeDOS tabs, and OS-native privilege elevation (`osascript` on macOS, `pkexec` on Linux).
+- **`crates/beagle-ffi`** — C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding in third-party GUIs (Swift, Qt/C++, Electron, Flutter, or Tauri).
 - **`uefi-exfat`** — Standalone `#![no_std]` pure-Rust `x86_64-unknown-uefi` read-only exFAT `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` driver & chainloader embedded into `beagle-core` (zero third-party blobs).
 
 ## Usage
 
 ```bash
-# Build
-cargo build --release
+# Build CLI and native desktop GUI
+cargo build --release --workspace
+
+# Launch the native desktop GUI (prompts for admin privileges automatically on Start)
+./target/release/beagle-gui
 
 # List removable USB/SD drives (--all includes internal/system disks)
 ./target/release/beagle list

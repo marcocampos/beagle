@@ -22,10 +22,7 @@ A backlog of proposed features and enhancements to build on top of the current `
 - [x] **Linux Cross-Compilation & CI Pipeline** — Verified `x86_64-unknown-linux-gnu` compilation and clippy cleanliness (plus `BLKFLSBUF` cache invalidation in `LinuxBackend::open_ro`), and added `.github/workflows/ci.yml` covering macOS & Linux clippy, tests, release builds, UEFI chainloader builds, and C FFI header checks.
 
 ## 4. Cross-Platform GUI & Distribution
-- [ ] **Cross-Platform Desktop GUI**
-  - Build a GUI directly on `beagle-core` (e.g. **Tauri** with TypeScript UI, or native Rust **Slint / Iced / egui**) or via `beagle-ffi` (`include/beagle.h`) for Swift/Qt/Flutter.
-  - Add clean privilege elevation helpers (`pkexec`/polkit on Linux, privileged helper/XPC on macOS) leveraging `beagle-core`'s read/write API boundary.
-  - Real-time USB hotplug device watcher.
+- [x] **Cross-Platform Desktop GUI (`beagle-gui`)** — Built a compact Rufus-style native pure-Rust desktop GUI on `beagle-core` using `egui`/`eframe` + `rfd` (`crates/beagle-gui`) with real-time USB hotplug detection (`watch_devices`), drag-and-drop image inspection, Flash (Windows 11 bypasses, exFAT+UEFI, Linux ext4 persistence), Disk Check, and FreeDOS tabs, plus OS-native privilege elevation (`osascript` on macOS with live NDJSON progress streaming, `pkexec`/Polkit on Linux).
 - [ ] **Built-in Official ISO Downloader (Fido-style)**
   - Fetch official Ubuntu, Debian, Fedora, and Windows ISOs directly with automatic upstream SHA-256 verification.
 - [ ] **Packaging & Releases**

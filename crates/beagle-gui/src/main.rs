@@ -1,0 +1,1261 @@
+mod elevate;
+mod worker;
+
+use beagle_core::{
+    BlockDevice, CancelToken, DeviceEvent, DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions,
+    FlashMode, FlashOptions, FlashStage, FreeDosOptions, ImageInfo, ImageKind, IsoFilesystem,
+    PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions,
+};
+use eframe::egui::{self, Color32, RichText, Vec2};
+use elevate::{GuiJob, JobUpdate, format_bytes_human, is_root, spawn_job};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use worker::{BackgroundMsg, inspect_image_async, refresh_devices_async, start_device_watcher};
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Beagle — Bootable USB Creator")
+            .with_inner_size([540.0, 760.0])
+            .with_min_inner_size([480.0, 620.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Beagle",
+        options,
+        Box::new(|cc| Ok(Box::new(BeagleApp::new(&cc.egui_ctx)))),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Flash,
+    Check,
+    FreeDos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionChoice {
+    Auto,
+    Gpt,
+    Mbr,
+}
+
+impl PartitionChoice {
+    fn to_option(self) -> Option<PartitionScheme> {
+        match self {
+            Self::Auto => None,
+            Self::Gpt => Some(PartitionScheme::Gpt),
+            Self::Mbr => Some(PartitionScheme::Mbr),
+        }
+    }
+}
+
+struct PendingConfirmation {
+    title: String,
+    summary_lines: Vec<String>,
+    job: GuiJob,
+}
+
+struct ActiveRun {
+    cancel: CancelToken,
+    rx: Receiver<JobUpdate>,
+}
+
+struct BeagleApp {
+    dark_mode: bool,
+    tab: ActiveTab,
+
+    // Device state (populated & live-updated via hotplug watcher)
+    all_devices: Vec<BlockDevice>,
+    selected_device_id: Option<String>,
+    show_all_disks: bool,
+    allow_unsafe: bool,
+    device_error: Option<String>,
+    watcher_cancel: CancelToken,
+    bg_tx: Sender<BackgroundMsg>,
+    bg_rx: Receiver<BackgroundMsg>,
+
+    // Flash tab state
+    image_path: Option<PathBuf>,
+    image_info: Option<ImageInfo>,
+    image_inspecting: bool,
+    image_error: Option<String>,
+    flash_mode: FlashMode,
+    partition_choice: PartitionChoice,
+    target_system: TargetSystem,
+    iso_fs: IsoFilesystem,
+    volume_label: String,
+    verify: bool,
+    eject: bool,
+    // Windows 11 Unattended & Bypasses
+    win_bypass_hw: bool,
+    win_bypass_msa: bool,
+    win_disable_privacy: bool,
+    win_disable_bitlocker: bool,
+    win_local_user: String,
+    // Live Linux Persistence
+    enable_persistence: bool,
+    persist_use_all_free: bool,
+    persist_mib: u64,
+    persist_label: String,
+
+    // Check tab state
+    check_full: bool,
+    check_passes: u8,
+
+    // FreeDOS tab state
+    freedos_label: String,
+    freedos_dir: Option<PathBuf>,
+    freedos_extra_paths: Vec<PathBuf>,
+    freedos_verify: bool,
+    freedos_eject: bool,
+
+    // Confirmation modal & active worker
+    pending_confirm: Option<PendingConfirmation>,
+    active_run: Option<ActiveRun>,
+
+    // Shared progress & status state
+    status_stage: String,
+    progress_fraction: Option<f32>,
+    progress_detail: String,
+    progress_file: String,
+    banner_result: Option<(bool, String, String)>, // (ok, summary, detail)
+    log_lines: Vec<String>,
+    show_log: bool,
+}
+
+impl BeagleApp {
+    fn new(ctx: &egui::Context) -> Self {
+        let watcher_cancel = CancelToken::new();
+        let (bg_tx, bg_rx) = start_device_watcher(watcher_cancel.clone(), ctx.clone());
+
+        Self {
+            dark_mode: true,
+            tab: ActiveTab::Flash,
+            all_devices: Vec::new(),
+            selected_device_id: None,
+            show_all_disks: false,
+            allow_unsafe: false,
+            device_error: None,
+            watcher_cancel,
+            bg_tx,
+            bg_rx,
+
+            image_path: None,
+            image_info: None,
+            image_inspecting: false,
+            image_error: None,
+            flash_mode: FlashMode::Auto,
+            partition_choice: PartitionChoice::Auto,
+            target_system: TargetSystem::Auto,
+            iso_fs: IsoFilesystem::Auto,
+            volume_label: String::new(),
+            verify: true,
+            eject: false,
+            win_bypass_hw: false,
+            win_bypass_msa: false,
+            win_disable_privacy: false,
+            win_disable_bitlocker: false,
+            win_local_user: String::new(),
+            enable_persistence: false,
+            persist_use_all_free: false,
+            persist_mib: 4096,
+            persist_label: String::new(),
+
+            check_full: false,
+            check_passes: 1,
+
+            freedos_label: "BEAGLE_DOS".into(),
+            freedos_dir: None,
+            freedos_extra_paths: Vec::new(),
+            freedos_verify: true,
+            freedos_eject: false,
+
+            pending_confirm: None,
+            active_run: None,
+
+            status_stage: "Ready".into(),
+            progress_fraction: None,
+            progress_detail: String::new(),
+            progress_file: String::new(),
+            banner_result: None,
+            log_lines: vec!["Beagle GUI ready — insert a USB drive or select an image.".into()],
+            show_log: false,
+        }
+    }
+
+    fn visible_devices(&self) -> Vec<&BlockDevice> {
+        self.all_devices
+            .iter()
+            .filter(|d| self.show_all_disks || d.is_safe_removable())
+            .collect()
+    }
+
+    fn selected_device(&self) -> Option<&BlockDevice> {
+        let id = self.selected_device_id.as_deref()?;
+        self.visible_devices().into_iter().find(|d| d.id == id)
+    }
+
+    fn sync_selected_device(&mut self) {
+        let visible_ids: Vec<String> = self
+            .visible_devices()
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
+        if let Some(ref sel) = self.selected_device_id
+            && visible_ids.iter().any(|id| id == sel)
+        {
+            return;
+        }
+        self.selected_device_id = visible_ids.into_iter().next();
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        self.log_lines.push(msg.into());
+        if self.log_lines.len() > 250 {
+            self.log_lines.drain(..50);
+        }
+    }
+
+    fn set_image_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.image_path = Some(path.clone());
+        self.image_info = None;
+        self.image_error = None;
+        self.image_inspecting = true;
+        self.banner_result = None;
+        self.push_log(format!("Inspecting image: {}", path.display()));
+        inspect_image_async(path, self.bg_tx.clone(), ctx.clone());
+    }
+
+    fn poll_background(&mut self) {
+        let mut msgs = Vec::new();
+        while let Ok(m) = self.bg_rx.try_recv() {
+            msgs.push(m);
+        }
+        for msg in msgs {
+            match msg {
+                BackgroundMsg::DeviceListSnapshot(Ok(devs)) => {
+                    self.all_devices = devs;
+                    self.device_error = None;
+                    self.sync_selected_device();
+                }
+                BackgroundMsg::DeviceListSnapshot(Err(err)) => {
+                    self.device_error = Some(err.clone());
+                    self.push_log(format!("Device discovery error: {err}"));
+                }
+                BackgroundMsg::Hotplug(DeviceEvent::Added { device }) => {
+                    self.push_log(format!(
+                        "Device connected: {} ({}, {})",
+                        device.device_path.display(),
+                        device.name,
+                        format_bytes_human(device.size_bytes)
+                    ));
+                    self.all_devices.retain(|d| d.id != device.id);
+                    self.all_devices.push(device);
+                    self.all_devices.sort_by(|a, b| a.id.cmp(&b.id));
+                    self.sync_selected_device();
+                }
+                BackgroundMsg::Hotplug(DeviceEvent::Removed { id, device_path }) => {
+                    self.push_log(format!("Device removed: {}", device_path.display()));
+                    self.all_devices.retain(|d| d.id != id);
+                    self.sync_selected_device();
+                }
+                BackgroundMsg::ImageInspected { path, result } => {
+                    if self.image_path.as_ref() != Some(&path) {
+                        continue;
+                    }
+                    self.image_inspecting = false;
+                    match result {
+                        Ok(info) => {
+                            if let Some(ref lbl) = info.volume_label {
+                                self.volume_label = lbl.clone();
+                            }
+                            self.push_log(format!(
+                                "Detected {:?} ({}, recommended: {:?})",
+                                info.kind,
+                                format_bytes_human(info.file_size),
+                                info.recommended_mode
+                            ));
+                            self.image_info = Some(info);
+                            self.image_error = None;
+                        }
+                        Err(err) => {
+                            self.image_info = None;
+                            self.image_error = Some(err.clone());
+                            self.push_log(format!("Image inspection failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_active_job(&mut self, ctx: &egui::Context) {
+        let mut updates = Vec::new();
+        let mut finished = false;
+        if let Some(ref run) = self.active_run {
+            while let Ok(u) = run.rx.try_recv() {
+                if matches!(u, JobUpdate::Finished { .. } | JobUpdate::Failed(_)) {
+                    finished = true;
+                }
+                updates.push(u);
+            }
+        }
+
+        for upd in updates {
+            match upd {
+                JobUpdate::Progress(ev) => match ev {
+                    ProgressEvent::StageChanged { stage, message } => {
+                        self.status_stage = format!("{stage:?}: {message}");
+                        if stage == FlashStage::Completed {
+                            self.progress_fraction = Some(1.0);
+                        }
+                        self.push_log(message);
+                    }
+                    ProgressEvent::BytesProgress {
+                        stage,
+                        bytes_done,
+                        bytes_total,
+                        bytes_per_sec,
+                    } => {
+                        self.status_stage = match stage {
+                            FlashStage::Writing => "Writing image...".into(),
+                            FlashStage::Extracting => "Extracting files...".into(),
+                            FlashStage::SplittingWim => "Splitting WIM for FAT32...".into(),
+                            FlashStage::Verifying => "Verifying SHA-256...".into(),
+                            other => format!("{other:?}..."),
+                        };
+                        self.progress_fraction = bytes_total
+                            .filter(|&t| t > 0)
+                            .map(|t| (bytes_done as f32 / t as f32).clamp(0.0, 1.0));
+                        let speed_mib = bytes_per_sec / (1024.0 * 1024.0);
+                        self.progress_detail = match bytes_total {
+                            Some(t) => format!(
+                                "{} / {} ({:.1} MiB/s)",
+                                format_bytes_human(bytes_done),
+                                format_bytes_human(t),
+                                speed_mib
+                            ),
+                            None => format!("{} ({:.1} MiB/s)", format_bytes_human(bytes_done), speed_mib),
+                        };
+                    }
+                    ProgressEvent::FileProgress {
+                        path,
+                        files_done,
+                        files_total,
+                    } => {
+                        self.progress_file = format!("[{files_done}/{files_total}] {path}");
+                    }
+                    ProgressEvent::Warning { message } => {
+                        self.push_log(format!("WARNING: {message}"));
+                    }
+                },
+                JobUpdate::Finished {
+                    summary,
+                    detail,
+                    passed,
+                } => {
+                    self.status_stage = if passed {
+                        "Completed".into()
+                    } else {
+                        "Completed with issues".into()
+                    };
+                    self.progress_fraction = Some(1.0);
+                    self.progress_file.clear();
+                    self.push_log(format!("DONE: {summary} ({detail})"));
+                    self.banner_result = Some((passed, summary, detail));
+                    refresh_devices_async(self.bg_tx.clone(), ctx.clone());
+                }
+                JobUpdate::Failed(err) => {
+                    self.status_stage = "Failed".into();
+                    self.progress_fraction = None;
+                    self.progress_file.clear();
+                    self.push_log(format!("ERROR: {err}"));
+                    self.banner_result = Some((false, "Operation failed".into(), err));
+                }
+            }
+        }
+
+        if finished {
+            self.active_run = None;
+        }
+    }
+
+    fn start_confirmed_job(&mut self, job: GuiJob, ctx: &egui::Context) {
+        let cancel = CancelToken::new();
+        let (tx, rx) = mpsc::channel();
+        self.banner_result = None;
+        self.status_stage = if is_root() {
+            "Starting...".into()
+        } else {
+            "Requesting administrator privileges...".into()
+        };
+        self.progress_fraction = Some(0.0);
+        self.progress_detail.clear();
+        self.progress_file.clear();
+
+        spawn_job(job, cancel.clone(), tx, ctx.clone());
+        self.active_run = Some(ActiveRun { cancel, rx });
+    }
+
+    fn render_device_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, enabled: bool) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Device").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Refresh"))
+                            .clicked()
+                        {
+                            refresh_devices_async(self.bg_tx.clone(), ctx.clone());
+                        }
+                        if ui
+                            .add_enabled(enabled, egui::Checkbox::new(&mut self.show_all_disks, "Show all disks"))
+                            .changed()
+                        {
+                            self.sync_selected_device();
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                let visible: Vec<(String, String)> = self
+                    .visible_devices()
+                    .into_iter()
+                    .map(|dev| {
+                        (
+                            dev.id.clone(),
+                            format!(
+                                "{} — {} ({}, {})",
+                                dev.device_path.display(),
+                                dev.name,
+                                format_bytes_human(dev.size_bytes),
+                                dev.bus_type
+                            ),
+                        )
+                    })
+                    .collect();
+                let selected_label = self
+                    .selected_device()
+                    .map(|d| {
+                        let tag = if d.is_system {
+                            " [SYSTEM]"
+                        } else if d.is_read_only {
+                            " [RO]"
+                        } else if d.is_virtual {
+                            " [VIRTUAL]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{} — {} ({}, {}){}",
+                            d.device_path.display(),
+                            d.name,
+                            format_bytes_human(d.size_bytes),
+                            d.bus_type,
+                            tag
+                        )
+                    })
+                    .unwrap_or_else(|| "No removable USB drives detected".into());
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ComboBox::from_id_salt("beagle_device_combo")
+                        .width(ui.available_width())
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            if visible.is_empty() {
+                                ui.label("Plug in a USB drive (auto-detected live)");
+                            }
+                            for (dev_id, label) in &visible {
+                                ui.selectable_value(
+                                    &mut self.selected_device_id,
+                                    Some(dev_id.clone()),
+                                    label,
+                                );
+                            }
+                        });
+                });
+
+                if let Some(dev) = self.selected_device()
+                    && !dev.is_safe_removable()
+                {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        Color32::from_rgb(245, 166, 35),
+                        "⚠ Non-removable/system disk selected. Protected unless 'Allow unsafe' is enabled.",
+                    );
+                    ui.add_enabled(
+                        enabled,
+                        egui::Checkbox::new(
+                            &mut self.allow_unsafe,
+                            "Allow unsafe non-removable target (DANGEROUS)",
+                        ),
+                    );
+                }
+
+                if let Some(ref err) = self.device_error {
+                    ui.colored_label(Color32::from_rgb(235, 87, 87), err);
+                }
+            });
+    }
+
+    fn render_flash_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, enabled: bool) {
+        // Boot selection / Image card
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Boot Selection (Image)").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Select..."))
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter(
+                                    "Disk & ISO Images",
+                                    &["iso", "img", "raw", "gz", "xz", "zst"],
+                                )
+                                .pick_file()
+                        {
+                            self.set_image_path(path, ctx);
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                if let Some(ref path) = self.image_path {
+                    ui.label(
+                        RichText::new(path.display().to_string())
+                            .monospace()
+                            .size(12.0),
+                    );
+                } else {
+                    ui.weak("Click 'Select...' or drag & drop an .iso, .img, .gz, .xz, or .zst file here.");
+                }
+
+                if self.image_inspecting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Inspecting image headers...");
+                    });
+                } else if let Some(ref err) = self.image_error {
+                    ui.colored_label(Color32::from_rgb(235, 87, 87), err);
+                } else if let Some(ref info) = self.image_info {
+                    ui.add_space(4.0);
+                    let kind_str = match info.kind {
+                        ImageKind::WindowsIso => "Windows ISO",
+                        ImageKind::WindowsXpIso => "Windows XP/2003 ISO",
+                        ImageKind::HybridIso => "Hybrid Linux ISO",
+                        ImageKind::StandardIso => "Standard ISO",
+                        ImageKind::RawDisk => "Raw Disk Image",
+                        ImageKind::Unknown => "Raw Binary Image",
+                    };
+                    let mut badges = vec![
+                        kind_str.to_string(),
+                        format_bytes_human(info.file_size),
+                        format!("Recommended: {:?}", info.recommended_mode),
+                    ];
+                    if info.has_large_wim {
+                        badges.push("WIM > 4 GiB".into());
+                    }
+                    ui.colored_label(Color32::from_rgb(86, 204, 157), badges.join("  •  "));
+                }
+            });
+
+        ui.add_space(6.0);
+
+        // Format & Boot Options card
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Partition & Format Options").strong());
+                ui.add_space(4.0);
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::Grid::new("flash_opts_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Write mode");
+                            egui::ComboBox::from_id_salt("mode_combo")
+                                .width(220.0)
+                                .selected_text(format!("{:?}", self.flash_mode))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.flash_mode, FlashMode::Auto, "Auto (Recommended)");
+                                    ui.selectable_value(&mut self.flash_mode, FlashMode::Iso, "ISO Extract (FAT32 / exFAT)");
+                                    ui.selectable_value(&mut self.flash_mode, FlashMode::Raw, "Raw / DD Image");
+                                });
+                            ui.end_row();
+
+                            ui.label("Partition scheme");
+                            egui::ComboBox::from_id_salt("scheme_combo")
+                                .width(220.0)
+                                .selected_text(match self.partition_choice {
+                                    PartitionChoice::Auto => "Auto",
+                                    PartitionChoice::Gpt => "GPT (UEFI)",
+                                    PartitionChoice::Mbr => "MBR (BIOS / Dual)",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.partition_choice, PartitionChoice::Auto, "Auto");
+                                    ui.selectable_value(&mut self.partition_choice, PartitionChoice::Gpt, "GPT (UEFI)");
+                                    ui.selectable_value(&mut self.partition_choice, PartitionChoice::Mbr, "MBR (BIOS / Dual)");
+                                });
+                            ui.end_row();
+
+                            ui.label("Target system");
+                            egui::ComboBox::from_id_salt("target_sys_combo")
+                                .width(220.0)
+                                .selected_text(match self.target_system {
+                                    TargetSystem::Auto => "Auto",
+                                    TargetSystem::Uefi => "UEFI (non-CSM)",
+                                    TargetSystem::Bios => "Legacy BIOS / CSM",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.target_system, TargetSystem::Auto, "Auto");
+                                    ui.selectable_value(&mut self.target_system, TargetSystem::Uefi, "UEFI (non-CSM)");
+                                    ui.selectable_value(&mut self.target_system, TargetSystem::Bios, "Legacy BIOS / CSM");
+                                });
+                            ui.end_row();
+
+                            ui.label("Filesystem");
+                            egui::ComboBox::from_id_salt("fs_combo")
+                                .width(220.0)
+                                .selected_text(match self.iso_fs {
+                                    IsoFilesystem::Auto => "Auto (FAT32 / exFAT)",
+                                    IsoFilesystem::Fat32 => "FAT32 (auto WIM split)",
+                                    IsoFilesystem::Exfat => "exFAT + UEFI ESP (no 4 GiB limit)",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.iso_fs, IsoFilesystem::Auto, "Auto (FAT32 / exFAT)");
+                                    ui.selectable_value(&mut self.iso_fs, IsoFilesystem::Fat32, "FAT32 (auto WIM split)");
+                                    ui.selectable_value(&mut self.iso_fs, IsoFilesystem::Exfat, "exFAT + UEFI ESP (no 4 GiB limit)");
+                                });
+                            ui.end_row();
+
+                            ui.label("Volume label");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.volume_label)
+                                    .desired_width(220.0)
+                                    .hint_text("Auto from ISO"),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.verify, "Verify SHA-256 after write");
+                        ui.checkbox(&mut self.eject, "Eject when done");
+                    });
+                });
+            });
+
+        // Conditional Windows 11 Unattended & Bypasses section
+        let is_windows = matches!(
+            self.image_info.as_ref().map(|i| i.kind),
+            Some(ImageKind::WindowsIso)
+        );
+        if is_windows {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .corner_radius(6.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Windows 11 Unattended & Bypasses").strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Recommended").clicked() {
+                                    self.win_bypass_hw = true;
+                                    self.win_bypass_msa = true;
+                                    self.win_disable_privacy = true;
+                                    self.win_disable_bitlocker = true;
+                                }
+                            });
+                        });
+                        ui.checkbox(&mut self.win_bypass_hw, "Bypass TPM 2.0, Secure Boot & 4 GiB RAM checks");
+                        ui.checkbox(&mut self.win_bypass_msa, "Bypass Microsoft Account (online) requirement");
+                        ui.checkbox(&mut self.win_disable_privacy, "Skip OOBE privacy & telemetry questions");
+                        ui.checkbox(&mut self.win_disable_bitlocker, "Disable automatic BitLocker encryption");
+                        ui.horizontal(|ui| {
+                            ui.label("Local Admin username:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.win_local_user)
+                                    .desired_width(170.0)
+                                    .hint_text("Optional (e.g. admin)"),
+                            );
+                        });
+                    });
+                });
+        }
+
+        // Conditional Live Linux Persistence section
+        let is_hybrid_linux = matches!(
+            self.image_info.as_ref().map(|i| i.kind),
+            Some(ImageKind::HybridIso | ImageKind::RawDisk)
+        );
+        if is_hybrid_linux {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .corner_radius(6.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.checkbox(
+                            &mut self.enable_persistence,
+                            RichText::new("Create Live Linux ext4 persistence partition").strong(),
+                        );
+                        if self.enable_persistence {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.persist_use_all_free, "Use all remaining space");
+                                if !self.persist_use_all_free {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.persist_mib)
+                                            .range(64..=131_072)
+                                            .speed(64)
+                                            .suffix(" MiB"),
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Label:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.persist_label)
+                                        .desired_width(180.0)
+                                        .hint_text("Auto (writable / persistence)"),
+                                );
+                            });
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(10.0);
+
+        let can_start = enabled && self.selected_device().is_some() && self.image_path.is_some() && !self.image_inspecting;
+        let start_btn = egui::Button::new(RichText::new("START FLASH").strong().size(15.0))
+            .min_size(Vec2::new(ui.available_width(), 36.0));
+        if ui.add_enabled(can_start, start_btn).clicked() {
+            let dev = self.selected_device().unwrap().clone();
+            let image = self.image_path.clone().unwrap();
+
+            let unattend = WindowsUnattendOptions {
+                bypass_hardware_checks: self.win_bypass_hw,
+                bypass_msa: self.win_bypass_msa,
+                local_account: (!self.win_local_user.trim().is_empty())
+                    .then(|| self.win_local_user.trim().to_string()),
+                disable_privacy_questions: self.win_disable_privacy,
+                disable_bitlocker: self.win_disable_bitlocker,
+            };
+            if let Err(e) = unattend.validate() {
+                self.banner_result = Some((false, "Invalid Windows option".into(), e.to_string()));
+                return;
+            }
+
+            let options = FlashOptions {
+                mode: self.flash_mode,
+                partition_scheme: self.partition_choice.to_option(),
+                target_system: self.target_system,
+                iso_filesystem: self.iso_fs,
+                volume_label: (!self.volume_label.trim().is_empty())
+                    .then(|| self.volume_label.trim().to_string()),
+                verify: self.verify,
+                eject: self.eject,
+                safety: DeviceSafetyPolicy {
+                    allow_unsafe_target: self.allow_unsafe,
+                },
+                windows_unattend: unattend,
+                persist_mib: self.enable_persistence.then_some(if self.persist_use_all_free {
+                    0
+                } else {
+                    self.persist_mib
+                }),
+                persist_label: (self.enable_persistence && !self.persist_label.trim().is_empty())
+                    .then(|| self.persist_label.trim().to_string()),
+                ..FlashOptions::default()
+            };
+
+            self.pending_confirm = Some(PendingConfirmation {
+                title: "Confirm Destructive USB Flash".into(),
+                summary_lines: vec![
+                    format!("Image:  {}", image.display()),
+                    format!(
+                        "Target: {} ({}, {}, {})",
+                        dev.device_path.display(),
+                        dev.name,
+                        format_bytes_human(dev.size_bytes),
+                        dev.bus_type
+                    ),
+                    "ALL DATA ON THIS DEVICE WILL BE PERMANENTLY ERASED.".into(),
+                ],
+                job: GuiJob::Flash {
+                    image,
+                    target: dev.device_path.to_string_lossy().into_owned(),
+                    options,
+                },
+            });
+        }
+    }
+
+    fn render_check_tab(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("USB Health & Fake-Capacity Diagnostics").strong());
+                ui.add_space(4.0);
+                ui.weak("Detects counterfeit (wrap-around / silent-drop) flash drives and bad NAND blocks.");
+                ui.add_space(8.0);
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.radio_value(
+                        &mut self.check_full,
+                        false,
+                        "Quick Fake-Capacity Probe (~1–5 s, power-of-2 & linear checkpoints)",
+                    );
+                    ui.radio_value(
+                        &mut self.check_full,
+                        true,
+                        "Full Surface Bad-Block Scan (100% of reported capacity)",
+                    );
+                    if self.check_full {
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            ui.label("Passes:");
+                            ui.add(egui::Slider::new(&mut self.check_passes, 1..=4));
+                        });
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+        let can_start = enabled && self.selected_device().is_some();
+        let btn = egui::Button::new(RichText::new("START DISK CHECK").strong().size(15.0))
+            .min_size(Vec2::new(ui.available_width(), 36.0));
+        if ui.add_enabled(can_start, btn).clicked() {
+            let dev = self.selected_device().unwrap().clone();
+            let mode = if self.check_full {
+                DiskCheckMode::FullBadBlocks {
+                    passes: self.check_passes,
+                }
+            } else {
+                DiskCheckMode::QuickFakeCapacity
+            };
+            let options = DiskCheckOptions {
+                mode,
+                safety: DeviceSafetyPolicy {
+                    allow_unsafe_target: self.allow_unsafe,
+                },
+            };
+            self.pending_confirm = Some(PendingConfirmation {
+                title: "Confirm Destructive Disk Check".into(),
+                summary_lines: vec![
+                    format!("Mode:   {mode:?}"),
+                    format!(
+                        "Target: {} ({}, {})",
+                        dev.device_path.display(),
+                        dev.name,
+                        format_bytes_human(dev.size_bytes)
+                    ),
+                    "TEST PATTERNS WILL OVERWRITE EXISTING DATA ON THIS DRIVE.".into(),
+                ],
+                job: GuiJob::Check {
+                    target: dev.device_path.to_string_lossy().into_owned(),
+                    options,
+                },
+            });
+        }
+    }
+
+    fn render_freedos_tab(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("FreeDOS Bootable USB (Legacy BIOS)").strong());
+                ui.add_space(4.0);
+                ui.weak("Creates an MBR + FAT32 bootable DOS drive for BIOS/firmware flashing tools.");
+                ui.add_space(6.0);
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Volume label:");
+                        ui.add(egui::TextEdit::singleline(&mut self.freedos_label).desired_width(180.0));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("System files:");
+                        let src_text = self
+                            .freedos_dir
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "Built-in pure-x86 DOS shell (KERNEL.SYS)".into());
+                        ui.label(RichText::new(src_text).monospace().size(11.5));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose FreeDOS Folder...").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.freedos_dir = Some(dir);
+                        }
+                        if self.freedos_dir.is_some() && ui.button("Use Built-in").clicked() {
+                            self.freedos_dir = None;
+                        }
+                    });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Extra Files / Firmware Utilities").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.freedos_extra_paths.is_empty() && ui.small_button("Clear").clicked() {
+                                self.freedos_extra_paths.clear();
+                            }
+                            if ui.small_button("+ Folder").clicked()
+                                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.freedos_extra_paths.push(dir);
+                            }
+                            if ui.small_button("+ File").clicked()
+                                && let Some(files) = rfd::FileDialog::new().pick_files()
+                            {
+                                self.freedos_extra_paths.extend(files);
+                            }
+                        });
+                    });
+                    if self.freedos_extra_paths.is_empty() {
+                        ui.weak("Optional: add motherboard BIOS flasher files to copy onto C:\\");
+                    } else {
+                        for p in &self.freedos_extra_paths {
+                            ui.label(RichText::new(format!("• {}", p.display())).size(11.5));
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.freedos_verify, "Verify SHA-256 after write");
+                        ui.checkbox(&mut self.freedos_eject, "Eject when done");
+                    });
+                });
+            });
+
+        ui.add_space(10.0);
+        let can_start = enabled && self.selected_device().is_some();
+        let btn = egui::Button::new(RichText::new("CREATE FREEDOS USB").strong().size(15.0))
+            .min_size(Vec2::new(ui.available_width(), 36.0));
+        if ui.add_enabled(can_start, btn).clicked() {
+            let dev = self.selected_device().unwrap().clone();
+            let options = FreeDosOptions {
+                volume_label: if self.freedos_label.trim().is_empty() {
+                    "BEAGLE_DOS".into()
+                } else {
+                    self.freedos_label.trim().to_string()
+                },
+                freedos_dir: self.freedos_dir.clone(),
+                extra_paths: self.freedos_extra_paths.clone(),
+                verify: self.freedos_verify,
+                eject: self.freedos_eject,
+                safety: DeviceSafetyPolicy {
+                    allow_unsafe_target: self.allow_unsafe,
+                },
+            };
+            self.pending_confirm = Some(PendingConfirmation {
+                title: "Confirm FreeDOS USB Creation".into(),
+                summary_lines: vec![
+                    format!("Label:  {}", options.volume_label),
+                    format!(
+                        "Target: {} ({}, {})",
+                        dev.device_path.display(),
+                        dev.name,
+                        format_bytes_human(dev.size_bytes)
+                    ),
+                    "ALL DATA ON THIS DEVICE WILL BE PERMANENTLY ERASED.".into(),
+                ],
+                job: GuiJob::FreeDos {
+                    target: dev.device_path.to_string_lossy().into_owned(),
+                    options,
+                },
+            });
+        }
+    }
+
+    fn render_confirmation_modal(&mut self, ctx: &egui::Context) {
+        let mut confirm_action: Option<GuiJob> = None;
+        let mut close = false;
+
+        if let Some(ref pending) = self.pending_confirm {
+            egui::Window::new(&pending.title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    for (idx, line) in pending.summary_lines.iter().enumerate() {
+                        if idx + 1 == pending.summary_lines.len() {
+                            ui.add_space(6.0);
+                            ui.colored_label(Color32::from_rgb(245, 101, 101), RichText::new(line).strong());
+                        } else {
+                            ui.label(line);
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let erase_btn = egui::Button::new(
+                                RichText::new("Erase & Start").strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(200, 48, 48));
+                            if ui.add(erase_btn).clicked() {
+                                confirm_action = Some(pending.job.clone());
+                                close = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        if close {
+            self.pending_confirm = None;
+        }
+        if let Some(job) = confirm_action {
+            self.start_confirmed_job(job, ctx);
+        }
+    }
+}
+
+impl Drop for BeagleApp {
+    fn drop(&mut self) {
+        self.watcher_cancel.cancel();
+        if let Some(ref run) = self.active_run {
+            run.cancel.cancel();
+        }
+    }
+}
+
+impl eframe::App for BeagleApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_visuals(if self.dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+
+        self.poll_background();
+        self.poll_active_job(ctx);
+
+        // Handle OS drag-and-drop of ISO/IMG files onto the window
+        if self.active_run.is_none() {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            if let Some(first) = dropped.into_iter().next() {
+                self.tab = ActiveTab::Flash;
+                self.set_image_path(first, ctx);
+            }
+        }
+
+        let is_running = self.active_run.is_some();
+
+        // Top Header + Mode Tabs
+        egui::TopBottomPanel::top("beagle_header")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(10.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Beagle").strong().size(20.0));
+                    ui.weak("Bootable USB Creator");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let theme_lbl = if self.dark_mode { "Light" } else { "Dark" };
+                        if ui.small_button(theme_lbl).clicked() {
+                            self.dark_mode = !self.dark_mode;
+                        }
+                        let priv_badge = if is_root() {
+                            RichText::new("ROOT").small().color(Color32::from_rgb(86, 204, 157))
+                        } else {
+                            RichText::new("ELEVATE ON START")
+                                .small()
+                                .color(Color32::from_rgb(130, 170, 255))
+                        };
+                        ui.label(priv_badge);
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!is_running, |ui| {
+                        ui.selectable_value(&mut self.tab, ActiveTab::Flash, "Flash ISO / Image");
+                        ui.selectable_value(&mut self.tab, ActiveTab::Check, "Disk Check");
+                        ui.selectable_value(&mut self.tab, ActiveTab::FreeDos, "FreeDOS");
+                    });
+                });
+            });
+
+        // Bottom Shared Status / Progress / Log Panel
+        egui::TopBottomPanel::bottom("beagle_status")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(10.0))
+            .show(ctx, |ui| {
+                if let Some((ok, ref summary, ref detail)) = self.banner_result {
+                    let color = if ok {
+                        Color32::from_rgb(72, 199, 142)
+                    } else {
+                        Color32::from_rgb(241, 70, 104)
+                    };
+                    ui.colored_label(color, RichText::new(summary).strong());
+                    if !detail.is_empty() {
+                        ui.label(RichText::new(detail).size(12.0));
+                    }
+                    ui.add_space(4.0);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.status_stage).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref run) = self.active_run
+                            && ui.button("Cancel").clicked()
+                        {
+                            run.cancel.cancel();
+                        }
+                        if ui.small_button(if self.show_log { "Hide Log" } else { "Log" }).clicked() {
+                            self.show_log = !self.show_log;
+                        }
+                    });
+                });
+
+                let frac = self.progress_fraction.unwrap_or(0.0);
+                let mut bar = egui::ProgressBar::new(frac).animate(is_running);
+                if !self.progress_detail.is_empty() {
+                    bar = bar.text(&self.progress_detail);
+                } else if self.progress_fraction.is_some() {
+                    bar = bar.show_percentage();
+                }
+                ui.add(bar);
+
+                if !self.progress_file.is_empty() {
+                    ui.label(RichText::new(&self.progress_file).monospace().size(11.0));
+                }
+
+                if self.show_log {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(110.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &self.log_lines {
+                                ui.label(RichText::new(line).monospace().size(11.0));
+                            }
+                        });
+                }
+            });
+
+        // Center Scrollable Body
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.render_device_picker(ui, ctx, !is_running);
+                ui.add_space(6.0);
+                match self.tab {
+                    ActiveTab::Flash => self.render_flash_tab(ui, ctx, !is_running),
+                    ActiveTab::Check => self.render_check_tab(ui, !is_running),
+                    ActiveTab::FreeDos => self.render_freedos_tab(ui, !is_running),
+                }
+            });
+        });
+
+        self.render_confirmation_modal(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elevate::{GuiJob, applescript_escape, build_cli_args, shell_quote_posix};
+    use beagle_core::{
+        DiskCheckMode, DiskCheckOptions, FlashMode, FlashOptions, FreeDosOptions, IsoFilesystem,
+        PartitionScheme, TargetSystem, WindowsUnattendOptions,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn shell_and_applescript_quoting_handle_special_chars() {
+        assert_eq!(shell_quote_posix("/tmp/my file.iso"), "'/tmp/my file.iso'");
+        assert_eq!(shell_quote_posix("bob's.iso"), "'bob'\\''s.iso'");
+        assert_eq!(
+            applescript_escape(r#"echo "hi" && \test"#),
+            r#"echo \"hi\" && \\test"#
+        );
+    }
+
+    #[test]
+    fn build_cli_args_maps_flash_check_and_freedos_jobs() {
+        let flash_job = GuiJob::Flash {
+            image: PathBuf::from("/isos/Win11 25H2.iso"),
+            target: "/dev/disk4".into(),
+            options: FlashOptions {
+                mode: FlashMode::Iso,
+                partition_scheme: Some(PartitionScheme::Gpt),
+                target_system: TargetSystem::Uefi,
+                iso_filesystem: IsoFilesystem::Exfat,
+                volume_label: Some("WIN11".into()),
+                verify: true,
+                eject: true,
+                windows_unattend: WindowsUnattendOptions {
+                    bypass_hardware_checks: true,
+                    bypass_msa: true,
+                    local_account: Some("marco".into()),
+                    disable_privacy_questions: true,
+                    disable_bitlocker: true,
+                },
+                persist_mib: Some(4096),
+                persist_label: Some("writable".into()),
+                ..Default::default()
+            },
+        };
+        let args = build_cli_args(&flash_job);
+        assert!(args.contains(&"--json".to_string()));
+        assert!(args.contains(&"--fs".to_string()));
+        assert!(args.contains(&"exfat".to_string()));
+        assert!(args.contains(&"--win-bypass-hw".to_string()));
+        assert!(args.contains(&"--win-local-user".to_string()));
+        assert!(args.contains(&"marco".to_string()));
+        assert!(args.contains(&"--persist-mib".to_string()));
+        assert!(args.contains(&"4096".to_string()));
+        assert_eq!(args.last().unwrap(), "/dev/disk4");
+
+        let check_job = GuiJob::Check {
+            target: "/dev/sdb".into(),
+            options: DiskCheckOptions {
+                mode: DiskCheckMode::FullBadBlocks { passes: 2 },
+                ..Default::default()
+            },
+        };
+        let cargs = build_cli_args(&check_job);
+        assert_eq!(
+            cargs,
+            vec!["--json", "check", "--yes", "--mode", "full", "--passes", "2", "/dev/sdb"]
+        );
+
+        let dos_job = GuiJob::FreeDos {
+            target: "/dev/disk5".into(),
+            options: FreeDosOptions {
+                volume_label: "BIOS_UPD".into(),
+                extra_paths: vec![PathBuf::from("/tmp/BIOS.ROM")],
+                ..Default::default()
+            },
+        };
+        let dargs = build_cli_args(&dos_job);
+        assert!(dargs.contains(&"freedos".to_string()));
+        assert!(dargs.contains(&"--copy".to_string()));
+        assert!(dargs.contains(&"/tmp/BIOS.ROM".to_string()));
+    }
+}
