@@ -6,7 +6,8 @@ use beagle_core::{
     ProgressEvent, TargetSystem, WindowsUnattendOptions, create_freedos_usb, default_backend,
     inspect_image,
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell, generate};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -165,6 +166,12 @@ enum Commands {
         /// Include internal/system and virtual disks
         #[arg(long)]
         all: bool,
+    },
+    /// Generate shell completion scripts (bash, zsh, fish, elvish, powershell)
+    Completions {
+        /// Target shell to generate completions for
+        #[arg(value_enum)]
+        shell: Shell,
     },
 }
 
@@ -877,6 +884,32 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                     }
                 }
             })
+        }
+
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            let bin_name = cmd.get_name().to_string();
+            generate(shell, &mut cmd, bin_name, &mut io::stdout());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_shell_completions_for_bash_zsh_and_fish() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            generate(shell, &mut cmd, "beagle", &mut buf);
+            let script = String::from_utf8(buf).expect("valid UTF-8 completion script");
+            assert!(
+                !script.is_empty() && script.contains("beagle") && script.contains("flash"),
+                "completion script for {shell:?} should reference beagle and flash"
+            );
         }
     }
 }

@@ -1,0 +1,80 @@
+.TH BEAGLE 1 "2026" "Beagle 0.1.0" "User Commands"
+.SH NAME
+beagle \- cross-platform bootable USB creator and disk utility
+.SH SYNOPSIS
+.B beagle
+[\fB\-\-json\fR]
+\fICOMMAND\fR [\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B beagle
+creates bootable USB drives from Windows, Linux, FreeDOS, and raw disk images on macOS and Linux, and checks USB flash drives for counterfeit capacity or bad blocks.
+.PP
+A native desktop GUI companion is available via
+.BR beagle-gui (1).
+.SH GLOBAL OPTIONS
+.TP
+.B \-\-json
+Emit machine-readable JSON output (NDJSON progress events during long-running operations).
+.SH COMMANDS
+.TP
+.B list [\-\-all]
+List available removable USB/SD target block devices. Pass
+.B \-\-all
+to include internal and virtual disks.
+.TP
+.B inspect \fIIMAGE\fR [\-\-files]
+Inspect an ISO, raw disk image, or compressed image (\fI.gz\fR, \fI.xz\fR, \fI.zst\fR) without modifying any device.
+.TP
+.B flash \fIIMAGE\fR \fITARGET\fR [OPTIONS]
+Flash \fIIMAGE\fR to the whole block device \fITARGET\fR (e.g., \fI/dev/disk4\fR on macOS or \fI/dev/sdb\fR on Linux).
+.RS
+.TP
+.B \-\-mode \fIauto|raw|iso\fR
+Select flashing strategy (default: \fIauto\fR).
+.TP
+.B \-\-scheme \fIgpt|mbr\fR
+Partition table scheme in \fIiso\fR mode.
+.TP
+.B \-\-fs \fIauto|fat32|exfat\fR
+Target filesystem in \fIiso\fR mode. \fIexfat\fR creates a dual-partition layout with Beagle's built-in UEFI exFAT driver so \fI>4 GiB\fR files do not require splitting.
+.TP
+.B \-\-target\-system \fIauto|uefi|bios\fR, \fB\-\-bios\fR
+Select UEFI or Legacy BIOS boot support.
+.TP
+.B \-\-win\-defaults, \-\-win\-bypass\-hw, \-\-win\-bypass\-msa, \-\-win\-local\-user \fINAME\fR
+Generate a Windows 10/11 \fIautounattend.xml\fR with hardware/MSA bypasses and local admin provisioning.
+.TP
+.B \-\-persist\-mib \fISIZE\fR [\-\-persist\-label \fILABEL\fR]
+Append a formatted \fIext4\fR persistence partition after flashing a hybrid Linux ISO (0 uses all remaining space).
+.TP
+.B \-\-no\-verify, \-\-eject, \-y/\-\-yes, \-\-allow\-unsafe
+Control read-back SHA-256 verification, post-flash eject, confirmation prompts, and safety overrides.
+.RE
+.TP
+.B freedos \fITARGET\fR [\-\-label \fILABEL\fR] [\-\-freedos\-dir \fIDIR\fR] [\-\-copy \fIPATH\fR]...
+Create a Legacy BIOS FreeDOS-compatible bootable USB drive (using the built-in DOS shell or upstream FreeDOS files) and optionally copy firmware/BIOS update files onto the root volume.
+.TP
+.B check \fITARGET\fR [\-\-mode \fIquick|full\fR] [\-\-passes \fI1..4\fR]
+Destructively test a USB drive for fake capacity / wrap-around (\fIquick\fR) or full-surface bad blocks (\fIfull\fR).
+.TP
+.B watch [\-\-all]
+Stream real-time block device plug and unplug events.
+.TP
+.B completions \fISHELL\fR
+Generate shell completion scripts for \fIbash\fR, \fIzsh\fR, \fIfish\fR, \fIelvish\fR, or \fIpowershell\fR.
+.SH EXAMPLES
+.nf
+# List removable USB drives
+beagle list
+
+# Flash Windows 11 with exFAT + UEFI driver and unattended bypasses
+sudo beagle flash --fs exfat --win-defaults --win-local-user marco Win11.iso /dev/disk4
+
+# Flash Ubuntu with a 4 GiB ext4 persistence partition
+sudo beagle flash ubuntu-24.04.iso /dev/sdb --persist-mib 4096
+
+# Generate zsh completions
+beagle completions zsh > ~/.zsh/completions/_beagle
+.fi
+.SH LICENSE
+Dual-licensed under MIT or Apache-2.0.

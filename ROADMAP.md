@@ -25,5 +25,4 @@ A backlog of proposed features and enhancements to build on top of the current `
 - [x] **Cross-Platform Desktop GUI (`beagle-gui`)** — Built a compact Rufus-style native pure-Rust desktop GUI on `beagle-core` using `egui`/`eframe` + `rfd` (`crates/beagle-gui`) with real-time USB hotplug detection (`watch_devices`), drag-and-drop image inspection, Flash (Windows 11 bypasses, exFAT+UEFI, Linux ext4 persistence), Disk Check, and FreeDOS tabs, plus OS-native privilege elevation (`osascript` on macOS with live NDJSON progress streaming, `pkexec`/Polkit on Linux).
 - [ ] **Built-in Official ISO Downloader (Fido-style)**
   - Fetch official Ubuntu, Debian, Fedora, and Windows ISOs directly with automatic upstream SHA-256 verification.
-- [ ] **Packaging & Releases**
-  - Homebrew formula (`macOS`), `.deb` / `.rpm` / AppImage (`Linux`), and shell completions (`bash`, `zsh`, `fish`).
+- [x] **Packaging & Releases** — Added `beagle completions <shell>` (`bash`, `zsh`, `fish`, `elvish`, `powershell`), man page (`packaging/man/beagle.1`), SVG + pure-Python PNG/ICNS icon generator, macOS `.app` bundle + `.dmg` + tarball builder and Homebrew Formula/Cask (`packaging/homebrew/`), Linux `.deb` + `.rpm` + `.AppImage` + Polkit policy + `.desktop`/AppStream packaging (`packaging/linux/`, `packaging/scripts/`), and automated `.github/workflows/release.yml` release pipeline.

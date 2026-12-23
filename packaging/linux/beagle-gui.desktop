@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Beagle
+GenericName=Bootable USB Creator
+Comment=Create bootable Windows, Linux, and FreeDOS USB drives
+Exec=beagle-gui %f
+Icon=beagle
+Terminal=false
+Categories=System;Utility;
+Keywords=usb;iso;flash;bootable;rufus;windows;linux;freedos;
+MimeType=application/x-cd-image;application/x-raw-disk-image;application/x-raw-disk-image-xz-compressed;
+StartupWMClass=beagle-gui

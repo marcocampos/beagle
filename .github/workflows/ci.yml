@@ -53,3 +53,10 @@ jobs:
 
       - name: Verify C FFI header syntax
         run: cc -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/beagle-ffi/include/beagle.h
+
+      - name: Verify packaging scripts and shell completions
+        run: |
+          bash -n packaging/scripts/*.sh
+          ./target/release/beagle completions bash > /dev/null
+          ./target/release/beagle completions zsh > /dev/null
+          ./target/release/beagle completions fish > /dev/null

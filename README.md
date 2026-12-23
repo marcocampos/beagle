@@ -70,7 +70,33 @@ sudo ./target/release/beagle check /dev/disk4 --mode full --passes 2
 
 # Watch for real-time USB plug/unplug events (native DiskArbitration on macOS)
 ./target/release/beagle watch
+
+# Generate shell completions (bash, zsh, fish, elvish, powershell)
+./target/release/beagle completions zsh > ~/.zsh/completions/_beagle
+./target/release/beagle completions bash > ~/.local/share/bash-completion/completions/beagle
+./target/release/beagle completions fish > ~/.config/fish/completions/beagle.fish
 ```
+
+## Packaging & Releases
+
+Packaging scripts and distribution metadata live under [`packaging/`](packaging/):
+
+- **macOS (`.app` + `.dmg` + `.tar.gz` + Homebrew)**:
+  ```bash
+  cargo build --release --workspace
+  packaging/scripts/package-macos.sh
+  ```
+  Produces `dist/Beagle-<version>-macos-<arch>.dmg` (containing `Beagle.app` with both `beagle-gui` and `beagle`, ad-hoc or Developer ID signed) and `dist/beagle-<version>-macos-<arch>.tar.gz`. Homebrew templates are provided in [`packaging/homebrew/beagle.rb`](packaging/homebrew/beagle.rb) (Formula) and [`packaging/homebrew/beagle-gui.rb`](packaging/homebrew/beagle-gui.rb) (Cask).
+- **Linux (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`)**:
+  ```bash
+  cargo build --release --workspace
+  packaging/scripts/package-deb.sh
+  packaging/scripts/package-rpm.sh
+  packaging/scripts/package-appimage.sh
+  packaging/scripts/package-linux-tarball.sh
+  ```
+  Packages include desktop integration (`beagle-gui.desktop`), SVG/PNG icons, AppStream metadata, a Polkit policy (`io.github.beagle.policy` for `pkexec`), `beagle.1` man page, and `bash`/`zsh`/`fish` shell completions.
+- **Automated Releases**: Pushing a Git tag matching `v*` (e.g. `v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build macOS Universal `.dmg` + tarballs, Linux `.deb` / `.rpm` / `.AppImage` / `.tar.gz`, and `SHA256SUMS.txt`.
 
 ## Running Tests
 
