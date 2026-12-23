@@ -10,6 +10,7 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
   - **Linux & utility USB modes** — Pure-Rust `ext4` persistence partition appender (`--persist-mib` / `--persist-label` supporting Ubuntu `writable` and Debian `persistence` + `/persistence.conf` on MBR and GPT hybrid ISOs), pure-x86 Legacy BIOS Linux `bzImage` bootloader (`BGLINUX.SYS`, 1.4 KiB) for non-hybrid ISOLINUX/SYSLINUX ISOs, and Legacy BIOS FreeDOS-compatible bootable USB mode (`beagle freedos`, with built-in DOS shell or upstream FreeDOS `KERNEL.SYS`).
   - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
+  - **Built-in official ISO downloader** — Dynamically resolves official release links and upstream SHA-256 checksums for Ubuntu, Debian, Fedora, Alpine Linux, Arch Linux, FreeDOS, and Windows 10/11 (plus direct custom HTTPS URLs) with HTTP Range resume and automatic SHA-256 verification (`beagle download` + `beagle-gui` **Download ISO** tab).
   - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB UEFI ESP** dual-partition mode (with Beagle's 9 KiB `#![no_std]` pure-Rust UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …) and XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
 - **`crates/beagle-cli`** — Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, and `--json` / NDJSON output.
 - **`crates/beagle-gui`** — Native pure-Rust Rufus-style desktop GUI (`beagle-gui`, built on `eframe`/`egui` + `rfd`) with live USB hotplug detection, drag-and-drop image inspection, Flash/Check/FreeDOS tabs, and OS-native privilege elevation (`osascript` on macOS, `pkexec` on Linux).
@@ -70,6 +71,14 @@ sudo ./target/release/beagle check /dev/disk4 --mode full --passes 2
 
 # Watch for real-time USB plug/unplug events (native DiskArbitration on macOS)
 ./target/release/beagle watch
+
+# List and download official OS ISOs with automatic upstream SHA-256 verification
+./target/release/beagle download --list
+./target/release/beagle download ubuntu --variant desktop --version 24.04
+./target/release/beagle download debian --variant live-xfce
+./target/release/beagle download fedora --variant workstation
+./target/release/beagle download alpine --variant standard
+./target/release/beagle download windows11 --lang en-US
 
 # Generate shell completions (bash, zsh, fish, elvish, powershell)
 ./target/release/beagle completions zsh > ~/.zsh/completions/_beagle

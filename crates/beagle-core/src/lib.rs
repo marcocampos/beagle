@@ -1,5 +1,6 @@
 pub mod device;
 pub mod diagnostics;
+pub mod download;
 pub mod error;
 pub mod flash;
 pub mod freedos;
@@ -15,6 +16,10 @@ pub use device::{
 };
 pub use diagnostics::{
     BadBlockKind, BadBlockRecord, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker,
+};
+pub use download::{
+    CatalogEntry, DistroId, DownloadOptions, DownloadQuery, DownloadReport, IsoArch,
+    IsoDownloader, ResolvedRelease, default_downloads_dir,
 };
 pub use error::{BeagleError, Result};
 pub use flash::{FlashEngine, FlashMode, FlashOptions, FlashReport, TargetSystem};

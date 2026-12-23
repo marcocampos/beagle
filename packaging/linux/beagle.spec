@@ -5,7 +5,7 @@ Version:        %{_beagle_version}
 Release:        1%{?dist}
 Summary:        Cross-platform Rufus-inspired bootable USB creator (CLI + GUI)
 License:        MIT OR Apache-2.0
-URL:            https://github.com/OWNER/beagle
+URL:            https://github.com/marcocampos/beagle
 
 Requires:       glibc
 Requires:       libxkbcommon

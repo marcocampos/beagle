@@ -2188,3 +2188,241 @@ fn build_synthetic_iso9660_files(volume_label: &str, files: &[(&str, &[u8])]) ->
 
     iso
 }
+
+#[test]
+fn download_parsers_handle_ubuntu_debian_fedora_alpine_and_freedos() {
+    use beagle_core::download::{
+        parse_alpine_releases_yaml, parse_fedora_releases_json, parse_freedos_verify_txt,
+        parse_sha256sums,
+    };
+    use beagle_core::{DistroId, IsoArch, IsoDownloader};
+
+    assert!(!IsoDownloader::catalog().is_empty());
+
+    // 1. GNU SHA256SUMS (Ubuntu/Debian/Arch format with binary '*' and './' prefixes)
+    let sums = "\
+# comment line
+a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 *ubuntu-24.04.2-desktop-amd64.iso
+1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff  ./debian-13.0.0-amd64-netinst.iso
+short_invalid_hash  ignored.iso
+";
+    let parsed = parse_sha256sums(sums);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, "ubuntu-24.04.2-desktop-amd64.iso");
+    assert_eq!(parsed[1].0, "debian-13.0.0-amd64-netinst.iso");
+
+    // 2. Fedora releases.json (chooses highest numeric stable version, ignores Beta)
+    let fedora_json = r#"[
+      {"version":"41","arch":"x86_64","link":"https://dl.fedoraproject.org/Fedora-Workstation-Live-x86_64-41-1.4.iso","variant":"Workstation","subvariant":"Workstation","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":"2400000000"},
+      {"version":"42","arch":"x86_64","link":"https://dl.fedoraproject.org/Fedora-Workstation-Live-42-1.1.x86_64.iso","variant":"Workstation","subvariant":"Workstation","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":"2500000000"},
+      {"version":"43 Beta","arch":"x86_64","link":"https://dl.fedoraproject.org/Fedora-Workstation-Live-43_Beta.iso","variant":"Workstation","subvariant":"Workstation","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":"2600000000"}
+    ]"#;
+    let fed = parse_fedora_releases_json(
+        fedora_json,
+        "workstation",
+        None,
+        IsoArch::X86_64,
+        "https://fedoraproject.org/releases.json",
+    )
+    .unwrap();
+    assert_eq!(fed.distro, Some(DistroId::Fedora));
+    assert_eq!(fed.version, "42");
+    assert_eq!(fed.filename, "Fedora-Workstation-Live-42-1.1.x86_64.iso");
+    assert_eq!(
+        fed.sha256.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(fed.expected_size, Some(2_500_000_000));
+
+    // 3. Alpine latest-releases.yaml (including standalone '-' item markers as published upstream)
+    let alpine_yaml = "\
+---
+-
+  flavor: alpine-standard
+  version: 3.21.3
+  iso: alpine-standard-3.21.3-x86_64.iso
+  size: 218103808
+  sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+-
+  flavor: alpine-extended
+  version: 3.21.3
+  iso: alpine-extended-3.21.3-x86_64.iso
+  size: 890000000
+  sha256: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+";
+    let alp = parse_alpine_releases_yaml(
+        alpine_yaml,
+        "extended",
+        IsoArch::X86_64,
+        "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64",
+        "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml",
+    )
+    .unwrap();
+    assert_eq!(alp.distro, Some(DistroId::Alpine));
+    assert_eq!(alp.version, "3.21.3");
+    assert_eq!(alp.filename, "alpine-extended-3.21.3-x86_64.iso");
+    assert_eq!(alp.expected_size, Some(890_000_000));
+
+    // 4. FreeDOS verify.txt (filters out MD5 and SHA512, keeps SHA256)
+    let verify_txt = "\
+# MD5:
+0123456789abcdef0123456789abcdef  FD14-LiveCD.zip
+# SHA256:
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  FD14-LiveCD.zip
+# SHA512:
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  FD14-LiveCD.zip
+";
+    let fd = parse_freedos_verify_txt(verify_txt);
+    assert_eq!(fd.len(), 1);
+    assert_eq!(fd[0].0, "FD14-LiveCD.zip");
+}
+
+#[test]
+fn iso_downloader_streams_resumes_verifies_and_rejects_corrupt_http() {
+    use beagle_core::{DownloadOptions, IsoArch, IsoDownloader, ResolvedRelease};
+    use sha2::{Digest, Sha256};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    // Bind a tiny local HTTP/1.1 test server with Range support; skip gracefully if sandbox
+    // forbids loopback socket binding.
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("failed binding loopback HTTP test server: {e}"),
+    };
+    let addr = listener.local_addr().unwrap();
+
+    // Probe loopback connect: skip gracefully only in restricted sandboxes that forbid TCP connect.
+    match std::net::TcpStream::connect(addr) {
+        Ok(probe) => {
+            drop(probe);
+            let _ = listener.accept();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("unexpected loopback probe error: {e}"),
+    }
+
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let expected_sha = format!("{:x}", Sha256::digest(&payload));
+    let payload_arc = Arc::new(payload.clone());
+
+    let server_handle = thread::spawn(move || {
+        // Serve 3 requests: fresh download, resumed Range download, and bad-hash download
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+
+            let range_start = req.lines().find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                let rest = lower.strip_prefix("range: bytes=")?;
+                let start_str = rest.split('-').next()?;
+                start_str.trim().parse::<usize>().ok()
+            });
+
+            if let Some(start) = range_start {
+                let slice = &payload_arc[start.min(payload_arc.len())..];
+                let end = payload_arc.len().saturating_sub(1);
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Length: {}\r\n\
+                     Content-Range: bytes {}-{}/{}\r\n\
+                     Connection: close\r\n\r\n",
+                    slice.len(),
+                    start,
+                    end,
+                    payload_arc.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(slice);
+            } else {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Length: {}\r\n\
+                     Accept-Ranges: bytes\r\n\
+                     Connection: close\r\n\r\n",
+                    payload_arc.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_arc);
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let downloader = IsoDownloader::new();
+    let base_release = ResolvedRelease {
+        distro: None,
+        name: "Test OS".into(),
+        variant: "standard".into(),
+        version: "1.0".into(),
+        arch: IsoArch::X86_64,
+        filename: "test-os.iso".into(),
+        url: format!("http://{addr}/test-os.iso"),
+        sha256: Some(expected_sha.clone()),
+        expected_size: Some(payload.len() as u64),
+        checksum_source: None,
+    };
+
+    // 1. Fresh download + SHA-256 verification
+    let opts = DownloadOptions {
+        output_dir: dir.path().to_path_buf(),
+        output_path: None,
+        resume: true,
+        verify_sha256: true,
+        overwrite: false,
+    };
+    let rep = downloader
+        .download(&base_release, &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(rep.verified);
+    assert!(!rep.skipped_existing);
+    assert_eq!(rep.bytes_downloaded, payload.len() as u64);
+    assert_eq!(rep.sha256, expected_sha);
+    assert_eq!(fs::read(&rep.output_path).unwrap(), payload);
+
+    // 2. Existing verified file skips network completely
+    let rep_skip = downloader
+        .download(&base_release, &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(rep_skip.verified);
+    assert!(rep_skip.skipped_existing);
+    assert_eq!(rep_skip.bytes_downloaded, 0);
+
+    // 3. Resumed download from partial `.part` file via HTTP 206 Range
+    fs::remove_file(&rep.output_path).unwrap();
+    let part_path = dir.path().join("test-os.iso.part");
+    let prefix_len = 40_000usize;
+    fs::write(&part_path, &payload[..prefix_len]).unwrap();
+    let rep_resume = downloader
+        .download(&base_release, &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(rep_resume.verified);
+    assert_eq!(rep_resume.resumed_from_bytes, prefix_len as u64);
+    assert_eq!(
+        rep_resume.bytes_downloaded,
+        (payload.len() - prefix_len) as u64
+    );
+    assert_eq!(fs::read(&rep_resume.output_path).unwrap(), payload);
+
+    // 4. Corrupt / mismatched SHA-256 fails and does not create final output file
+    let mut bad_release = base_release.clone();
+    bad_release.filename = "corrupt-os.iso".into();
+    bad_release.sha256 =
+        Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into());
+    let err = downloader
+        .download(&bad_release, &opts, &NoopProgress, &CancelToken::new())
+        .unwrap_err();
+    assert!(matches!(err, BeagleError::VerificationFailed { .. }));
+    assert!(!dir.path().join("corrupt-os.iso").exists());
+
+    let _ = server_handle.join();
+}

@@ -1,10 +1,11 @@
 use beagle_core::device::MockBackend;
 use beagle_core::{
-    BiosBootTarget, CancelToken, DeviceBackend, DeviceEvent, DeviceFilter, DeviceSafetyPolicy,
-    DiskCheckMode, DiskCheckOptions, DiskChecker, FlashEngine, FlashMode, FlashOptions,
-    FlashStage, FnProgress, FreeDosOptions, IsoFilesystem, MockDevice, PartitionScheme,
-    ProgressEvent, TargetSystem, WindowsUnattendOptions, create_freedos_usb, default_backend,
-    inspect_image,
+    BeagleError, BiosBootTarget, CancelToken, DeviceBackend, DeviceEvent, DeviceFilter,
+    DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskChecker, DistroId, DownloadOptions,
+    DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashStage, FnProgress, FreeDosOptions,
+    IsoArch, IsoDownloader, IsoFilesystem, MockDevice, PartitionScheme, ProgressEvent,
+    TargetSystem, WindowsUnattendOptions, create_freedos_usb, default_backend,
+    default_downloads_dir, inspect_image,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -172,6 +173,50 @@ enum Commands {
         /// Target shell to generate completions for
         #[arg(value_enum)]
         shell: Shell,
+    },
+    /// Download official OS ISOs (Ubuntu, Debian, Fedora, Alpine, Arch, FreeDOS, Windows) with SHA-256 verification
+    Download {
+        /// Official distro id (ubuntu, debian, fedora, alpine, arch, freedos, windows11, windows10)
+        distro: Option<String>,
+        /// List curated official OS catalog entries and exit
+        #[arg(long)]
+        list: bool,
+        /// Distro variant (e.g., desktop, server, netinst, live-xfce, workstation, kde, standard, livecd)
+        #[arg(long)]
+        variant: Option<String>,
+        /// Distro version (e.g., 24.04, 22.04, 42, 1.4, latest)
+        #[arg(long)]
+        version: Option<String>,
+        /// Target CPU architecture (x86_64 or aarch64)
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+        /// ISO language for Windows downloads (e.g., en-US, "English (United States)", Spanish)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Direct HTTPS/HTTP URL to download instead of resolving a catalog distro
+        #[arg(long)]
+        url: Option<String>,
+        /// Expected SHA-256 hex digest (for `--url` or to override upstream checksum)
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Output directory (defaults to ~/Downloads)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Explicit output file path (overrides `--out-dir` and remote filename)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Only resolve the official download URL and SHA-256 without downloading
+        #[arg(long)]
+        resolve_only: bool,
+        /// Disable HTTP Range resume of partial `.part` files
+        #[arg(long)]
+        no_resume: bool,
+        /// Skip upstream SHA-256 checksum verification
+        #[arg(long)]
+        no_verify: bool,
+        /// Overwrite existing destination file if present
+        #[arg(short = 'f', long)]
+        force: bool,
     },
 }
 
@@ -890,6 +935,245 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             let mut cmd = Cli::command();
             let bin_name = cmd.get_name().to_string();
             generate(shell, &mut cmd, bin_name, &mut io::stdout());
+            Ok(())
+        }
+
+        Commands::Download {
+            distro,
+            list,
+            variant,
+            version,
+            arch,
+            lang,
+            url,
+            sha256,
+            out_dir,
+            output,
+            resolve_only,
+            no_resume,
+            no_verify,
+            force,
+        } => {
+            if list {
+                let catalog = IsoDownloader::catalog();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&catalog).unwrap());
+                } else {
+                    println!(
+                        "{:<11} {:<14} {:<13} {:<8} DESCRIPTION",
+                        "DISTRO", "VARIANT", "VERSION", "ARCH"
+                    );
+                    println!("{}", "-".repeat(92));
+                    for item in &catalog {
+                        println!(
+                            "{:<11} {:<14} {:<13} {:<8} {}",
+                            item.distro.as_str(),
+                            item.variant,
+                            item.version,
+                            item.arch.as_str(),
+                            item.description
+                        );
+                    }
+                    println!();
+                    println!("Examples:");
+                    println!("  beagle download ubuntu --variant desktop --version 24.04");
+                    println!("  beagle download debian --variant live-xfce");
+                    println!("  beagle download fedora --variant workstation");
+                    println!("  beagle download alpine --variant standard");
+                    println!("  beagle download windows11 --lang en-US");
+                }
+                return Ok(());
+            }
+
+            let downloader = IsoDownloader::new();
+            let parsed_arch: IsoArch = arch
+                .parse()
+                .map_err(|e: String| BeagleError::DownloadError(e))?;
+
+            let mut release = if let Some(direct_url) = url {
+                let filename = direct_url
+                    .split('?')
+                    .next()
+                    .and_then(|s| s.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("download.iso")
+                    .to_string();
+                beagle_core::ResolvedRelease {
+                    distro: None,
+                    name: filename.clone(),
+                    variant: "custom".into(),
+                    version: "custom".into(),
+                    arch: parsed_arch,
+                    filename,
+                    url: direct_url,
+                    sha256: sha256.clone(),
+                    expected_size: None,
+                    checksum_source: None,
+                }
+            } else {
+                let distro_str = distro.ok_or_else(|| {
+                    BeagleError::DownloadError(
+                        "specify a distro (e.g., `beagle download ubuntu`), `--url <URL>`, or `--list`"
+                            .into(),
+                    )
+                })?;
+                let parsed_distro: DistroId = distro_str
+                    .parse()
+                    .map_err(|e: String| BeagleError::DownloadError(e))?;
+                let query = DownloadQuery {
+                    distro: parsed_distro,
+                    variant,
+                    version,
+                    arch: parsed_arch,
+                    language: lang,
+                };
+                if !cli.json {
+                    println!(
+                        "→ Resolving latest official {} image…",
+                        parsed_distro.display_name()
+                    );
+                }
+                let mut rel = downloader.resolve(&query)?;
+                if let Some(override_hash) = sha256 {
+                    rel.sha256 = Some(override_hash);
+                }
+                rel
+            };
+
+            if let Some(ref mut h) = release.sha256 {
+                *h = h.trim().to_ascii_lowercase();
+            }
+
+            if resolve_only {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&release).unwrap());
+                } else {
+                    println!("Name:     {}", release.name);
+                    println!("Filename: {}", release.filename);
+                    println!("URL:      {}", release.url);
+                    if let Some(sz) = release.expected_size {
+                        println!("Size:     {}", format_bytes(sz));
+                    }
+                    if let Some(h) = &release.sha256 {
+                        println!("SHA-256:  {h}");
+                    }
+                    if let Some(src) = &release.checksum_source {
+                        println!("Source:   {src}");
+                    }
+                }
+                return Ok(());
+            }
+
+            let opts = DownloadOptions {
+                output_dir: out_dir.unwrap_or_else(default_downloads_dir),
+                output_path: output,
+                resume: !no_resume,
+                verify_sha256: !no_verify,
+                overwrite: force,
+            };
+
+            let cancel = CancelToken::new();
+            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
+            let reporter = FnProgress(|event: ProgressEvent| {
+                if cli.json {
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        println!("{line}");
+                    }
+                    return;
+                }
+                let mut guard = bar_slot.lock().unwrap();
+                match event {
+                    ProgressEvent::StageChanged { stage, message } => {
+                        if let Some(pb) = guard.take() {
+                            pb.finish_and_clear();
+                        }
+                        if stage == FlashStage::Completed {
+                            println!("✓ {message}");
+                        } else {
+                            println!("→ {message}");
+                        }
+                    }
+                    ProgressEvent::BytesProgress {
+                        stage,
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    } => {
+                        let pb = guard.get_or_insert_with(|| {
+                            let pb = match bytes_total {
+                                Some(total) => ProgressBar::new(total),
+                                None => ProgressBar::new_spinner(),
+                            };
+                            let template = if bytes_total.is_some() {
+                                "{prefix:>11} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
+                            } else {
+                                "{prefix:>11} {spinner} {bytes} ({bytes_per_sec})"
+                            };
+                            pb.set_style(
+                                ProgressStyle::with_template(template)
+                                    .unwrap()
+                                    .progress_chars("=> "),
+                            );
+                            pb
+                        });
+                        pb.set_prefix(match stage {
+                            FlashStage::Downloading => "Downloading",
+                            FlashStage::Verifying => "Verifying",
+                            _ => "Working",
+                        });
+                        if let Some(total) = bytes_total {
+                            pb.set_length(total);
+                        }
+                        pb.set_position(bytes_done);
+                    }
+                    ProgressEvent::Warning { message } => {
+                        if let Some(pb) = guard.as_ref() {
+                            pb.println(format!("⚠ {message}"));
+                        } else {
+                            eprintln!("⚠ {message}");
+                        }
+                    }
+                    ProgressEvent::FileProgress { .. } => {}
+                }
+            });
+
+            let report = downloader.download(&release, &opts, &reporter, &cancel)?;
+            if let Some(pb) = bar_slot.lock().unwrap().take() {
+                pb.finish_and_clear();
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Saved:   {} ({})",
+                    report.output_path.display(),
+                    format_bytes(report.total_bytes)
+                );
+                println!(
+                    "SHA-256: {} ({})",
+                    report.sha256,
+                    if report.verified {
+                        "VERIFIED against official upstream checksum"
+                    } else {
+                        "unverified"
+                    }
+                );
+                if report.skipped_existing {
+                    println!("Status:  Reused existing verified file");
+                } else if report.bytes_downloaded > 0 {
+                    println!(
+                        "Speed:   {:.2} MiB/s ({:.2}s){}",
+                        report.avg_mb_per_sec,
+                        report.elapsed_ms as f64 / 1000.0,
+                        if report.resumed_from_bytes > 0 {
+                            format!(", resumed from {}", format_bytes(report.resumed_from_bytes))
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }
             Ok(())
         }
     }

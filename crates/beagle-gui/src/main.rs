@@ -2,12 +2,13 @@ mod elevate;
 mod worker;
 
 use beagle_core::{
-    BlockDevice, CancelToken, DeviceEvent, DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions,
-    FlashMode, FlashOptions, FlashStage, FreeDosOptions, ImageInfo, ImageKind, IsoFilesystem,
-    PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions,
+    BlockDevice, CancelToken, CatalogEntry, DeviceEvent, DeviceSafetyPolicy, DiskCheckMode,
+    DiskCheckOptions, DistroId, DownloadOptions, DownloadQuery, FlashMode, FlashOptions,
+    FlashStage, FreeDosOptions, ImageInfo, ImageKind, IsoArch, IsoDownloader, IsoFilesystem,
+    PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions, default_downloads_dir,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
-use elevate::{GuiJob, JobUpdate, format_bytes_human, is_root, spawn_job};
+use elevate::{GuiJob, JobUpdate, format_bytes_human, is_root, spawn_download_job, spawn_job};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use worker::{BackgroundMsg, inspect_image_async, refresh_devices_async, start_device_watcher};
@@ -32,6 +33,7 @@ fn main() -> eframe::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Flash,
+    Download,
     Check,
     FreeDos,
 }
@@ -113,6 +115,17 @@ struct BeagleApp {
     freedos_verify: bool,
     freedos_eject: bool,
 
+    // Official ISO Downloader tab state
+    catalog: Vec<CatalogEntry>,
+    selected_catalog_idx: usize,
+    dl_arch: IsoArch,
+    dl_language: String,
+    dl_output_dir: PathBuf,
+    dl_resume: bool,
+    dl_verify: bool,
+    dl_overwrite: bool,
+    last_downloaded_iso: Option<PathBuf>,
+
     // Confirmation modal & active worker
     pending_confirm: Option<PendingConfirmation>,
     active_run: Option<ActiveRun>,
@@ -173,6 +186,16 @@ impl BeagleApp {
             freedos_extra_paths: Vec::new(),
             freedos_verify: true,
             freedos_eject: false,
+
+            catalog: IsoDownloader::catalog(),
+            selected_catalog_idx: 0,
+            dl_arch: IsoArch::X86_64,
+            dl_language: "English (United States)".into(),
+            dl_output_dir: default_downloads_dir(),
+            dl_resume: true,
+            dl_verify: true,
+            dl_overwrite: false,
+            last_downloaded_iso: None,
 
             pending_confirm: None,
             active_run: None,
@@ -298,7 +321,12 @@ impl BeagleApp {
         let mut finished = false;
         if let Some(ref run) = self.active_run {
             while let Ok(u) = run.rx.try_recv() {
-                if matches!(u, JobUpdate::Finished { .. } | JobUpdate::Failed(_)) {
+                if matches!(
+                    u,
+                    JobUpdate::Finished { .. }
+                        | JobUpdate::Downloaded { .. }
+                        | JobUpdate::Failed(_)
+                ) {
                     finished = true;
                 }
                 updates.push(u);
@@ -322,6 +350,7 @@ impl BeagleApp {
                         bytes_per_sec,
                     } => {
                         self.status_stage = match stage {
+                            FlashStage::Downloading => "Downloading ISO...".into(),
                             FlashStage::Writing => "Writing image...".into(),
                             FlashStage::Extracting => "Extracting files...".into(),
                             FlashStage::SplittingWim => "Splitting WIM for FAT32...".into(),
@@ -368,6 +397,19 @@ impl BeagleApp {
                     self.push_log(format!("DONE: {summary} ({detail})"));
                     self.banner_result = Some((passed, summary, detail));
                     refresh_devices_async(self.bg_tx.clone(), ctx.clone());
+                }
+                JobUpdate::Downloaded {
+                    path,
+                    summary,
+                    detail,
+                } => {
+                    self.status_stage = "Download completed".into();
+                    self.progress_fraction = Some(1.0);
+                    self.progress_file.clear();
+                    self.push_log(format!("DOWNLOADED: {} ({detail})", path.display()));
+                    self.last_downloaded_iso = Some(path.clone());
+                    self.set_image_path(path, ctx);
+                    self.banner_result = Some((true, summary, detail));
                 }
                 JobUpdate::Failed(err) => {
                     self.status_stage = "Failed".into();
@@ -526,6 +568,13 @@ impl BeagleApp {
                                 .pick_file()
                         {
                             self.set_image_path(path, ctx);
+                        }
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Download..."))
+                            .on_hover_text("Download an official Ubuntu, Debian, Fedora, Alpine, Arch, FreeDOS, or Windows ISO")
+                            .clicked()
+                        {
+                            self.tab = ActiveTab::Download;
                         }
                     });
                 });
@@ -802,6 +851,184 @@ impl BeagleApp {
                     options,
                 },
             });
+        }
+    }
+
+    fn render_download_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, enabled: bool) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Official OS ISO Catalog").strong());
+                ui.add_space(4.0);
+                ui.weak("Resolves official upstream download links & SHA-256 checksums dynamically.");
+                ui.add_space(6.0);
+
+                let selected_entry = self
+                    .catalog
+                    .get(self.selected_catalog_idx)
+                    .cloned();
+                let selected_name = selected_entry
+                    .as_ref()
+                    .map(|e| format!("{} — {} ({})", e.name, e.variant, e.version))
+                    .unwrap_or_else(|| "Select an OS...".into());
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::Grid::new("download_opts_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Operating system");
+                            egui::ComboBox::from_id_salt("dl_catalog_combo")
+                                .width(290.0)
+                                .selected_text(selected_name)
+                                .show_ui(ui, |ui| {
+                                    for (idx, item) in self.catalog.iter().enumerate() {
+                                        let label = format!(
+                                            "{} ({}, {})",
+                                            item.name, item.variant, item.version
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.selected_catalog_idx,
+                                            idx,
+                                            label,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Architecture");
+                            egui::ComboBox::from_id_salt("dl_arch_combo")
+                                .width(180.0)
+                                .selected_text(match self.dl_arch {
+                                    IsoArch::X86_64 => "x86_64 / amd64 (PC)",
+                                    IsoArch::Aarch64 => "aarch64 / arm64",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.dl_arch,
+                                        IsoArch::X86_64,
+                                        "x86_64 / amd64 (PC)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.dl_arch,
+                                        IsoArch::Aarch64,
+                                        "aarch64 / arm64",
+                                    );
+                                });
+                            ui.end_row();
+
+                            if let Some(ref entry) = selected_entry
+                                && matches!(entry.distro, DistroId::Windows11 | DistroId::Windows10)
+                            {
+                                ui.label("Language");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.dl_language)
+                                        .desired_width(220.0)
+                                        .hint_text("English (United States)"),
+                                );
+                                ui.end_row();
+                            }
+
+                            ui.label("Save to folder");
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(self.dl_output_dir.display().to_string())
+                                        .monospace()
+                                        .size(11.5),
+                                );
+                                if ui.small_button("Browse...").clicked()
+                                    && let Some(dir) = rfd::FileDialog::new()
+                                        .set_directory(&self.dl_output_dir)
+                                        .pick_folder()
+                                {
+                                    self.dl_output_dir = dir;
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    if let Some(ref entry) = selected_entry {
+                        ui.add_space(4.0);
+                        ui.weak(&entry.description);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.dl_resume, "Resume partial downloads");
+                        ui.checkbox(&mut self.dl_verify, "Verify SHA-256");
+                        ui.checkbox(&mut self.dl_overwrite, "Overwrite existing");
+                    });
+                });
+            });
+
+        if let Some(ref downloaded) = self.last_downloaded_iso.clone() {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            Color32::from_rgb(86, 204, 157),
+                            format!(
+                                "Ready: {}",
+                                downloaded
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("image.iso")
+                            ),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Use in Flash Tab →"))
+                                .clicked()
+                            {
+                                self.set_image_path(downloaded.clone(), ctx);
+                                self.tab = ActiveTab::Flash;
+                            }
+                        });
+                    });
+                });
+        }
+
+        ui.add_space(10.0);
+        let can_start = enabled && self.catalog.get(self.selected_catalog_idx).is_some();
+        let btn = egui::Button::new(RichText::new("DOWNLOAD & VERIFY ISO").strong().size(15.0))
+            .min_size(Vec2::new(ui.available_width(), 36.0));
+        if ui.add_enabled(can_start, btn).clicked()
+            && let Some(entry) = self.catalog.get(self.selected_catalog_idx).cloned()
+        {
+            let query = DownloadQuery {
+                distro: entry.distro,
+                variant: Some(entry.variant),
+                version: Some(entry.version),
+                arch: self.dl_arch,
+                language: if matches!(entry.distro, DistroId::Windows11 | DistroId::Windows10)
+                    && !self.dl_language.trim().is_empty()
+                {
+                    Some(self.dl_language.trim().to_string())
+                } else {
+                    None
+                },
+            };
+            let options = DownloadOptions {
+                output_dir: self.dl_output_dir.clone(),
+                output_path: None,
+                resume: self.dl_resume,
+                verify_sha256: self.dl_verify,
+                overwrite: self.dl_overwrite,
+            };
+
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::channel();
+            self.banner_result = None;
+            self.status_stage = "Resolving official download...".into();
+            self.progress_fraction = Some(0.0);
+            self.progress_detail.clear();
+            self.progress_file.clear();
+            spawn_download_job(query, options, cancel.clone(), tx, ctx.clone());
+            self.active_run = Some(ActiveRun { cancel, rx });
         }
     }
 
@@ -1096,7 +1323,8 @@ impl eframe::App for BeagleApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!is_running, |ui| {
-                        ui.selectable_value(&mut self.tab, ActiveTab::Flash, "Flash ISO / Image");
+                        ui.selectable_value(&mut self.tab, ActiveTab::Flash, "Flash ISO");
+                        ui.selectable_value(&mut self.tab, ActiveTab::Download, "Download ISO");
                         ui.selectable_value(&mut self.tab, ActiveTab::Check, "Disk Check");
                         ui.selectable_value(&mut self.tab, ActiveTab::FreeDos, "FreeDOS");
                     });
@@ -1163,10 +1391,13 @@ impl eframe::App for BeagleApp {
         // Center Scrollable Body
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.render_device_picker(ui, ctx, !is_running);
-                ui.add_space(6.0);
+                if self.tab != ActiveTab::Download {
+                    self.render_device_picker(ui, ctx, !is_running);
+                    ui.add_space(6.0);
+                }
                 match self.tab {
                     ActiveTab::Flash => self.render_flash_tab(ui, ctx, !is_running),
+                    ActiveTab::Download => self.render_download_tab(ui, ctx, !is_running),
                     ActiveTab::Check => self.render_check_tab(ui, !is_running),
                     ActiveTab::FreeDos => self.render_freedos_tab(ui, !is_running),
                 }

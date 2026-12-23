@@ -62,6 +62,9 @@ Stream real-time block device plug and unplug events.
 .TP
 .B completions \fISHELL\fR
 Generate shell completion scripts for \fIbash\fR, \fIzsh\fR, \fIfish\fR, \fIelvish\fR, or \fIpowershell\fR.
+.TP
+.B download [\fIDISTRO\fR] [\-\-list] [\-\-variant \fIVAR\fR] [\-\-version \fIVER\fR] [\-\-arch \fIARCH\fR] [\-\-lang \fILANG\fR] [\-\-url \fIURL\fR] [\-\-resolve\-only]
+Resolve and download official OS ISOs (\fIubuntu\fR, \fIdebian\fR, \fIfedora\fR, \fIalpine\fR, \fIarch\fR, \fIfreedos\fR, \fIwindows11\fR, \fIwindows10\fR) with HTTP Range resume and automatic upstream SHA-256 verification.
 .SH EXAMPLES
 .nf
 # List removable USB drives

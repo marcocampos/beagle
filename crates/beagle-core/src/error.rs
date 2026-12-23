@@ -55,6 +55,9 @@ pub enum BeagleError {
     #[error("platform error: {0}")]
     PlatformError(String),
 
+    #[error("download error: {0}")]
+    DownloadError(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -77,6 +80,7 @@ impl BeagleError {
             Self::ArchiveError(_) => "ARCHIVE_ERROR",
             Self::WimError(_) => "WIM_ERROR",
             Self::PlatformError(_) => "PLATFORM_ERROR",
+            Self::DownloadError(_) => "DOWNLOAD_ERROR",
             Self::Io(_) => "IO_ERROR",
         }
     }

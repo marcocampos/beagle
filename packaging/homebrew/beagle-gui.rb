@@ -2,10 +2,10 @@ cask "beagle-gui" do
   version "0.1.0"
   sha256 "REPLACE_WITH_UNIVERSAL_DMG_SHA256"
 
-  url "https://github.com/OWNER/beagle/releases/download/v#{version}/Beagle-#{version}-macos-universal.dmg"
+  url "https://github.com/marcocampos/beagle/releases/download/v#{version}/Beagle-#{version}-macos-universal.dmg"
   name "Beagle"
   desc "Cross-platform Rufus-inspired bootable USB creator"
-  homepage "https://github.com/OWNER/beagle"
+  homepage "https://github.com/marcocampos/beagle"
 
   depends_on macos: ">= :monterey"
 

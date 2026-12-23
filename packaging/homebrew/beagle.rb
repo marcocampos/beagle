@@ -1,10 +1,10 @@
 class Beagle < Formula
   desc "Cross-platform Rufus-inspired bootable USB creator (CLI + native GUI)"
-  homepage "https://github.com/OWNER/beagle"
-  url "https://github.com/OWNER/beagle/archive/refs/tags/v0.1.0.tar.gz"
+  homepage "https://github.com/marcocampos/beagle"
+  url "https://github.com/marcocampos/beagle/archive/refs/tags/v0.1.0.tar.gz"
   sha256 "REPLACE_WITH_SOURCE_TARBALL_SHA256"
   license any_of: ["MIT", "Apache-2.0"]
-  head "https://github.com/OWNER/beagle.git", branch: "main"
+  head "https://github.com/marcocampos/beagle.git", branch: "main"
 
   depends_on "rust" => :build
 

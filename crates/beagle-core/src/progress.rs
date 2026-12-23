@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[serde(rename_all = "snake_case")]
 pub enum FlashStage {
     Inspecting,
+    Downloading,
     Unmounting,
     Partitioning,
     Formatting,

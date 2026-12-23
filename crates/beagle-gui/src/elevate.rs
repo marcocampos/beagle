@@ -1,8 +1,8 @@
 use beagle_core::{
-    CancelToken, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker, FlashEngine,
-    FlashMode, FlashOptions, FlashReport, FnProgress, FreeDosOptions, FreeDosReport,
-    IsoFilesystem, PartitionScheme, ProgressEvent, TargetSystem, create_freedos_usb,
-    default_backend,
+    CancelToken, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker, DownloadOptions,
+    DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashReport, FlashStage, FnProgress,
+    FreeDosOptions, FreeDosReport, IsoDownloader, IsoFilesystem, PartitionScheme, ProgressEvent,
+    TargetSystem, create_freedos_usb, default_backend,
 };
 use eframe::egui;
 #[cfg(target_os = "macos")]
@@ -46,6 +46,11 @@ pub enum JobUpdate {
         summary: String,
         detail: String,
         passed: bool,
+    },
+    Downloaded {
+        path: PathBuf,
+        summary: String,
+        detail: String,
     },
     Failed(String),
 }
@@ -673,4 +678,73 @@ fn format_freedos_report(rep: &FreeDosReport) -> (String, String) {
         }
     );
     (summary, detail)
+}
+
+/// Resolves and downloads an official OS ISO on a background thread (never requires root).
+pub fn spawn_download_job(
+    query: DownloadQuery,
+    options: DownloadOptions,
+    cancel: CancelToken,
+    tx: Sender<JobUpdate>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let send = move |upd: JobUpdate| {
+            let _ = tx.send(upd);
+            ctx.request_repaint();
+        };
+
+        send(JobUpdate::Progress(ProgressEvent::StageChanged {
+            stage: FlashStage::Inspecting,
+            message: format!(
+                "Resolving official {} release metadata...",
+                query.distro.display_name()
+            ),
+        }));
+
+        let downloader = IsoDownloader::new();
+        let release = match downloader.resolve(&query) {
+            Ok(rel) => rel,
+            Err(e) => {
+                send(JobUpdate::Failed(e.to_string()));
+                return;
+            }
+        };
+
+        send(JobUpdate::Progress(ProgressEvent::StageChanged {
+            stage: FlashStage::Downloading,
+            message: format!("Resolved {} -> {}", release.name, release.filename),
+        }));
+
+        let reporter = FnProgress(|ev| send(JobUpdate::Progress(ev)));
+        match downloader.download(&release, &options, &reporter, &cancel) {
+            Ok(rep) => {
+                let summary = if rep.skipped_existing {
+                    format!("Verified existing {} (ready to flash)", rep.release.filename)
+                } else {
+                    format!(
+                        "Downloaded {} ({}) in {:.1}s",
+                        rep.release.filename,
+                        format_bytes_human(rep.total_bytes),
+                        rep.elapsed_ms as f64 / 1000.0
+                    )
+                };
+                let detail = format!(
+                    "SHA-256: {} • {}",
+                    &rep.sha256[..rep.sha256.len().min(16)],
+                    if rep.verified {
+                        "Verified against official upstream checksum"
+                    } else {
+                        "Checksum recorded"
+                    }
+                );
+                send(JobUpdate::Downloaded {
+                    path: rep.output_path,
+                    summary,
+                    detail,
+                });
+            }
+            Err(e) => send(JobUpdate::Failed(e.to_string())),
+        }
+    });
 }
