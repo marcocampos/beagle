@@ -1,22 +1,35 @@
 mod elevate;
+mod icon;
+mod prefs;
 mod worker;
 
 use beagle_core::{
     BlockDevice, CancelToken, CatalogEntry, DeviceEvent, DeviceSafetyPolicy, DiskCheckMode,
     DiskCheckOptions, DistroId, DownloadOptions, DownloadQuery, FlashMode, FlashOptions,
     FlashStage, FreeDosOptions, ImageInfo, ImageKind, IsoArch, IsoDownloader, IsoFilesystem,
-    PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions, default_downloads_dir,
+    PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use elevate::{GuiJob, JobUpdate, format_bytes_human, is_root, spawn_download_job, spawn_job};
+use prefs::GuiPrefs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use worker::{BackgroundMsg, inspect_image_async, refresh_devices_async, start_device_watcher};
 
+fn parse_initial_image_arg() -> Option<PathBuf> {
+    std::env::args_os()
+        .skip(1)
+        .find(|arg| !arg.to_string_lossy().starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+}
+
 fn main() -> eframe::Result<()> {
+    let initial_image = parse_initial_image_arg();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Beagle — Bootable USB Creator")
+            .with_icon(icon::app_icon())
             .with_inner_size([540.0, 760.0])
             .with_min_inner_size([480.0, 620.0])
             .with_drag_and_drop(true),
@@ -26,7 +39,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Beagle",
         options,
-        Box::new(|cc| Ok(Box::new(BeagleApp::new(&cc.egui_ctx)))),
+        Box::new(move |cc| Ok(Box::new(BeagleApp::new(&cc.egui_ctx, initial_image)))),
     )
 }
 
@@ -124,6 +137,7 @@ struct BeagleApp {
     dl_resume: bool,
     dl_verify: bool,
     dl_overwrite: bool,
+    dl_auto_switch_flash: bool,
     last_downloaded_iso: Option<PathBuf>,
 
     // Confirmation modal & active worker
@@ -141,16 +155,17 @@ struct BeagleApp {
 }
 
 impl BeagleApp {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(ctx: &egui::Context, initial_image: Option<PathBuf>) -> Self {
+        let prefs = GuiPrefs::load();
         let watcher_cancel = CancelToken::new();
         let (bg_tx, bg_rx) = start_device_watcher(watcher_cancel.clone(), ctx.clone());
 
-        Self {
-            dark_mode: true,
+        let mut app = Self {
+            dark_mode: prefs.dark_mode,
             tab: ActiveTab::Flash,
             all_devices: Vec::new(),
             selected_device_id: None,
-            show_all_disks: false,
+            show_all_disks: prefs.show_all_disks,
             allow_unsafe: false,
             device_error: None,
             watcher_cancel,
@@ -166,8 +181,8 @@ impl BeagleApp {
             target_system: TargetSystem::Auto,
             iso_fs: IsoFilesystem::Auto,
             volume_label: String::new(),
-            verify: true,
-            eject: false,
+            verify: prefs.verify,
+            eject: prefs.eject,
             win_bypass_hw: false,
             win_bypass_msa: false,
             win_disable_privacy: false,
@@ -189,12 +204,13 @@ impl BeagleApp {
 
             catalog: IsoDownloader::catalog(),
             selected_catalog_idx: 0,
-            dl_arch: IsoArch::X86_64,
-            dl_language: "English (United States)".into(),
-            dl_output_dir: default_downloads_dir(),
-            dl_resume: true,
-            dl_verify: true,
+            dl_arch: prefs.dl_arch,
+            dl_language: prefs.dl_language,
+            dl_output_dir: prefs.dl_output_dir,
+            dl_resume: prefs.dl_resume,
+            dl_verify: prefs.dl_verify,
             dl_overwrite: false,
+            dl_auto_switch_flash: prefs.dl_auto_switch_flash,
             last_downloaded_iso: None,
 
             pending_confirm: None,
@@ -207,7 +223,28 @@ impl BeagleApp {
             banner_result: None,
             log_lines: vec!["Beagle GUI ready — insert a USB drive or select an image.".into()],
             show_log: false,
+        };
+
+        if let Some(path) = initial_image {
+            app.set_image_path(path, ctx);
         }
+        app
+    }
+
+    fn save_prefs(&self) {
+        GuiPrefs {
+            dark_mode: self.dark_mode,
+            show_all_disks: self.show_all_disks,
+            verify: self.verify,
+            eject: self.eject,
+            dl_arch: self.dl_arch,
+            dl_language: self.dl_language.clone(),
+            dl_output_dir: self.dl_output_dir.clone(),
+            dl_resume: self.dl_resume,
+            dl_verify: self.dl_verify,
+            dl_auto_switch_flash: self.dl_auto_switch_flash,
+        }
+        .save();
     }
 
     fn visible_devices(&self) -> Vec<&BlockDevice> {
@@ -409,6 +446,9 @@ impl BeagleApp {
                     self.push_log(format!("DOWNLOADED: {} ({detail})", path.display()));
                     self.last_downloaded_iso = Some(path.clone());
                     self.set_image_path(path, ctx);
+                    if self.dl_auto_switch_flash {
+                        self.tab = ActiveTab::Flash;
+                    }
                     self.banner_result = Some((true, summary, detail));
                 }
                 JobUpdate::Failed(err) => {
@@ -959,6 +999,10 @@ impl BeagleApp {
                         ui.checkbox(&mut self.dl_verify, "Verify SHA-256");
                         ui.checkbox(&mut self.dl_overwrite, "Overwrite existing");
                     });
+                    ui.checkbox(
+                        &mut self.dl_auto_switch_flash,
+                        "Auto-load into Flash tab when finished (1-click Download → Flash)",
+                    );
                 });
             });
 
@@ -1262,6 +1306,7 @@ impl BeagleApp {
 
 impl Drop for BeagleApp {
     fn drop(&mut self) {
+        self.save_prefs();
         self.watcher_cancel.cancel();
         if let Some(ref run) = self.active_run {
             run.cancel.cancel();
@@ -1488,5 +1533,24 @@ mod tests {
         assert!(dargs.contains(&"freedos".to_string()));
         assert!(dargs.contains(&"--copy".to_string()));
         assert!(dargs.contains(&"/tmp/BIOS.ROM".to_string()));
+    }
+
+    #[test]
+    fn embedded_icon_and_prefs_round_trip() {
+        let icon = super::icon::app_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert!(icon.rgba.iter().skip(3).step_by(4).any(|&a| a == 255));
+
+        let prefs = super::prefs::GuiPrefs {
+            dark_mode: false,
+            dl_auto_switch_flash: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let decoded: super::prefs::GuiPrefs = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.dark_mode);
+        assert!(!decoded.dl_auto_switch_flash);
     }
 }

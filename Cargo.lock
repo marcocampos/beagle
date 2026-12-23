@@ -284,6 +284,7 @@ dependencies = [
  "eframe",
  "libc",
  "rfd",
+ "serde",
  "serde_json",
  "uuid",
 ]

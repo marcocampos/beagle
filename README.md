@@ -117,9 +117,12 @@ cargo test --workspace
 
 ### Automated QEMU Boot Testing (BIOS & UEFI)
 
-With `qemu` installed (`brew install qemu` on macOS or `apt install qemu-system-x86 ovmf` on Linux), you can flash any ISO to a virtual USB `.img` (`--virtual-size`) and boot-test it headless with VGA screenshots and firmware debug logs:
+With `qemu` installed (`brew install qemu` on macOS or `apt install qemu-system-x86 ovmf` on Linux), you can run the headless CI regression suite (which live-boots both Legacy BIOS FreeDOS and UEFI `exFAT + UEFI:EXFAT` virtual USB images) or boot-test any custom ISO:
 
 ```bash
+# Headless CI boot regression suite (Legacy BIOS FreeDOS + UEFI exFAT chainloader)
+python3 scripts/ci_qemu_boot_test.py
+
 # Legacy BIOS test (SeaBIOS + virtual USB storage)
 python3 scripts/boot_test.py --iso Win7_x64.iso --firmware bios --bios-flag --size-mib 4096 --out-dir /tmp/beagle-win7
 

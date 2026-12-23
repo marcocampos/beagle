@@ -163,6 +163,21 @@ jobs:
     needs: [build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -174,6 +189,23 @@ jobs:
           cd release-files
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Render Homebrew Formula & Cask with release SHA-256s
+        run: |
+          chmod +x packaging/scripts/render-homebrew.sh
+          VER="${{ steps.ver.outputs.version }}"
+          DMG_SHA="$(awk '/macos-universal\.dmg$/{print $1}' release-files/SHA256SUMS.txt)"
+          SRC_SHA="REPLACE_WITH_SOURCE_TARBALL_SHA256"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VER}.tar.gz" -o /tmp/src.tar.gz
+            SRC_SHA="$(sha256sum /tmp/src.tar.gz | awk '{print $1}')"
+          fi
+          packaging/scripts/render-homebrew.sh \
+            --version "${VER}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --source-sha256 "${SRC_SHA}" \
+            --dmg-sha256 "${DMG_SHA}" \
+            --out-dir release-files
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v7

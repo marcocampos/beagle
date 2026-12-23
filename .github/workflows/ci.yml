@@ -22,11 +22,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Linux GUI dev libraries
+      - name: Install Linux GUI dev libraries and QEMU/OVMF
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl-dev libegl-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl-dev libegl-dev qemu-system-x86 ovmf
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -60,3 +60,7 @@ jobs:
           ./target/release/beagle completions bash > /dev/null
           ./target/release/beagle completions zsh > /dev/null
           ./target/release/beagle completions fish > /dev/null
+
+      - name: Run headless QEMU Legacy BIOS and UEFI exFAT boot regression tests
+        if: runner.os == 'Linux'
+        run: python3 scripts/ci_qemu_boot_test.py --beagle ./target/release/beagle
