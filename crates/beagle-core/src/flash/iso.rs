@@ -7,7 +7,7 @@ use crate::partition::{
     BiosBootTarget, PartitionScheme, create_single_partition, install_fat32_bios_vbr,
 };
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
-use crate::windows::split_wim;
+use crate::windows::{extract_file_from_wim, split_wim, stage_windows_xp_usb_boot};
 use crate::{BeagleError, Result};
 use std::io::{BufReader, Read, Write};
 use std::time::{Duration, Instant};
@@ -247,42 +247,70 @@ pub fn flash_iso(
         bytes_per_sec: bytes_written as f64 / secs,
     });
 
-    // Windows 7 x64 UEFI note:
-    // Official Windows 7 x64 ISOs omit `efi/boot/bootx64.efi` from the ISO root (`bootmgr.efi`
-    // is PE subsystem 16 and `efisys*.bin` contains CD-ROM-only `cdboot`). Warn clearly rather
-    // than writing an unbootable EFI stub.
+    // Windows 7 x64 UEFI compatibility fix:
+    // Official Windows 7 x64 ISOs omit `efi/boot/bootx64.efi` from the ISO root.
+    // Extract the genuine UEFI PE application (`subsystem = 10`, `bootmgfw.efi`) directly
+    // from `sources/install.wim` (or `sources/boot.wim`) in pure Rust.
     let has_efi_bootx64 = entries
         .iter()
         .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootx64.efi"));
     if !has_efi_bootx64 && image.kind == ImageKind::WindowsIso {
-        progress.on_event(ProgressEvent::Warning {
-            message: "ISO omits efi/boot/bootx64.efi (typical of Windows 7 ISOs). Use --bios on Legacy BIOS/CSM systems, or extract Windows/Boot/EFI/bootmgfw.efi from sources/install.wim to efi/boot/bootx64.efi for UEFI.".into(),
-        });
+        let mut extracted_efi: Option<(&str, Vec<u8>)> = None;
+        let mut last_err: Option<String> = None;
+        for &wim_path in &["sources/install.wim", "sources/boot.wim"] {
+            if entries.iter().any(|e| e.path.eq_ignore_ascii_case(wim_path)) {
+                match archive.open_entry_reader(wim_path).and_then(|mut r| {
+                    extract_file_from_wim(&mut r, 1, "Windows/Boot/EFI/bootmgfw.efi")
+                }) {
+                    Ok(efi_bytes) if is_valid_uefi_app_pe(&efi_bytes) => {
+                        extracted_efi = Some((wim_path, efi_bytes));
+                        break;
+                    }
+                    Ok(efi_bytes) => {
+                        last_err = Some(format!(
+                            "{wim_path}: extracted {} bytes but PE subsystem != 10",
+                            efi_bytes.len()
+                        ));
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("{wim_path}: {e}"));
+                    }
+                }
+            }
+        }
+
+        if let Some((src_wim, efi_bytes)) = extracted_efi {
+            let mut out_file = create_fat_file(&fs, "efi/boot/bootx64.efi")?;
+            out_file.write_all(&efi_bytes)?;
+            out_file.flush()?;
+            bytes_written += efi_bytes.len() as u64;
+            progress.on_event(ProgressEvent::Warning {
+                message: format!(
+                    "Extracted authentic Windows UEFI bootloader efi/boot/bootx64.efi ({} bytes) from {src_wim}",
+                    efi_bytes.len()
+                ),
+            });
+        } else {
+            let detail = last_err.unwrap_or_else(|| "no WIM found".into());
+            progress.on_event(ProgressEvent::Warning {
+                message: format!(
+                    "ISO omits efi/boot/bootx64.efi and bootmgfw.efi could not be extracted ({detail}); use --bios on Legacy BIOS/CSM systems."
+                ),
+            });
+        }
     }
 
     // Windows XP / Server 2003 Legacy BIOS boot staging:
-    // Stage SETUPLDR.BIN -> NTLDR, NTDETECT.COM, TXTSETUP.SIF (and BOOTFONT.BIN) at volume root
-    // so the FAT32 NTLDR VBR can chainload XP text-mode setup.
+    // Stage NTLDR, NTDETECT.COM, BOOTFONT.BIN, patched TXTSETUP.SIF, and `\$WIN_NT$.~BT\`
+    // boot-phase files so `SETUPLDR.BIN` boots XP Setup cleanly from USB-HDD.
     if bios_boot_target == BiosBootTarget::WindowsNtldr {
-        let xp_stage_files: &[(&str, &str)] = &[
-            ("i386/setupldr.bin", "NTLDR"),
-            ("i386/ntdetect.com", "NTDETECT.COM"),
-            ("i386/txtsetup.sif", "TXTSETUP.SIF"),
-            ("i386/bootfont.bin", "BOOTFONT.BIN"),
-        ];
-        for &(src, dest) in xp_stage_files {
-            let already_at_root = entries.iter().any(|e| e.path.eq_ignore_ascii_case(dest));
-            if !already_at_root
-                && let Ok(mut reader) = archive.open_entry_reader(src)
-            {
-                let mut out_file = create_fat_file(&fs, dest)?;
-                let copied = std::io::copy(&mut reader, &mut out_file)?;
-                out_file.flush()?;
-                bytes_written += copied;
-            }
-        }
+        let staged_bytes = stage_windows_xp_usb_boot(&archive, &entries, &fs, cancel)?;
+        bytes_written += staged_bytes;
         progress.on_event(ProgressEvent::Warning {
-            message: "Staged Windows XP Legacy BIOS boot files (NTLDR, NTDETECT.COM, TXTSETUP.SIF). Note: vanilla XP SP3 ISOs without slipstreamed USB storage boot drivers may require BIOS USB-CDROM emulation on some chipsets to avoid STOP 0x7B.".into(),
+            message: format!(
+                "Staged Windows XP Legacy BIOS USB boot files (NTLDR + $WIN_NT$.~BT, {} bytes)",
+                staged_bytes
+            ),
         });
     }
 
@@ -318,4 +346,17 @@ pub fn flash_iso(
         verified: false,
         elapsed_ms: 0,
     })
+}
+
+/// Checks if a PE buffer is an x64 UEFI Application (`IMAGE_SUBSYSTEM_EFI_APPLICATION = 10`).
+fn is_valid_uefi_app_pe(buf: &[u8]) -> bool {
+    if buf.len() < 0x40 || &buf[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]) as usize;
+    if pe_off + 24 + 70 > buf.len() || &buf[pe_off..pe_off + 4] != b"PE\0\0" {
+        return false;
+    }
+    let subsystem = u16::from_le_bytes([buf[pe_off + 24 + 68], buf[pe_off + 24 + 69]]);
+    subsystem == 10
 }

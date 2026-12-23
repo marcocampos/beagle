@@ -1070,5 +1070,33 @@ fn windows_xp_iso_auto_detects_bios_mbr_ntldr_and_stages_root_files() {
 
     let mut got_txtsetup = Vec::new();
     root.open_file("TXTSETUP.SIF").unwrap().read_to_end(&mut got_txtsetup).unwrap();
-    assert_eq!(got_txtsetup, txtsetup);
+    let txt_str = String::from_utf8_lossy(&got_txtsetup);
+    assert!(txt_str.contains("BootPath = \\$WIN_NT$.~BT\\"));
+    assert!(txt_str.contains("SetupSourcePath = \"\\\""));
+
+    // Verify `$WIN_NT$.~BT/TXTSETUP.SIF` and boot files were staged
+    let mut bt_txt = Vec::new();
+    root.open_file("$WIN_NT$.~BT/TXTSETUP.SIF")
+        .unwrap()
+        .read_to_end(&mut bt_txt)
+        .unwrap();
+    assert_eq!(bt_txt, got_txtsetup);
+
+    let mut bt_ntdetect = Vec::new();
+    root.open_file("$WIN_NT$.~BT/NTDETECT.COM")
+        .unwrap()
+        .read_to_end(&mut bt_ntdetect)
+        .unwrap();
+    assert_eq!(bt_ntdetect, ntdetect);
+}
+
+#[test]
+fn patch_txtsetup_sif_sets_usb_bootpath_and_source_path() {
+    use beagle_core::windows::patch_txtsetup_sif;
+
+    let sample = b"[SetupData]\r\nSetupSourcePath = \"\\I386\"\r\nMajorVersion = 5\r\n[Other]\r\nFoo = 1\r\n";
+    let patched = String::from_utf8(patch_txtsetup_sif(sample)).unwrap();
+    assert!(patched.contains("SetupSourcePath = \"\\\"\r\n"));
+    assert!(patched.contains("BootPath = \\$WIN_NT$.~BT\\\r\n"));
+    assert!(patched.contains("[Other]\r\nFoo = 1\r\n"));
 }
