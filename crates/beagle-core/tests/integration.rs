@@ -1100,3 +1100,27 @@ fn patch_txtsetup_sif_sets_usb_bootpath_and_source_path() {
     assert!(patched.contains("BootPath = \\$WIN_NT$.~BT\\\r\n"));
     assert!(patched.contains("[Other]\r\nFoo = 1\r\n"));
 }
+
+#[test]
+fn hybrid_iso_with_2048_byte_sector_gpt_detected_as_raw_mode() {
+    let dir = TempDir::new().unwrap();
+    let mut iso = vec![0u8; 64 * 1024];
+    // GPT header at 2048-byte LBA 1 (used by some Linux xorriso hybrid ISOs)
+    iso[2048..2056].copy_from_slice(b"EFI PART");
+    // ISO9660 PVD at sector 16 (offset 32768)
+    iso[32768] = 1;
+    iso[32769..32774].copy_from_slice(b"CD001");
+    iso[32768 + 40..32768 + 51].copy_from_slice(b"UBUNTU_TEST");
+
+    let path = dir.path().join("ubuntu_hybrid.iso");
+    fs::write(&path, &iso).unwrap();
+
+    let info = inspect_image(&path).unwrap();
+    assert!(info.has_gpt);
+    assert!(info.has_iso9660);
+    assert_eq!(info.kind, ImageKind::HybridIso);
+    assert_eq!(
+        info.recommended_mode,
+        beagle_core::image::RecommendedFlashMode::Raw
+    );
+}

@@ -175,14 +175,14 @@ def main() -> int:
             "-device",
             f"{controller},id=usbctrl",
             "-drive",
-            f"id=usb0,if=none,format=raw,file={disk_img}",
+            f"id=usb0,if=none,format=raw,snapshot=on,file={disk_img}",
             "-device",
             "usb-storage,bus=usbctrl.0,drive=usb0,bootindex=1",
         ])
     else:
         qemu_cmd.extend([
             "-drive",
-            f"format=raw,file={disk_img},if=ide,index=0,media=disk",
+            f"format=raw,snapshot=on,file={disk_img},if=ide,index=0,media=disk",
             "-boot",
             "order=c",
         ])

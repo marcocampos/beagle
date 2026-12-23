@@ -145,8 +145,9 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
         && header_buf[511] == 0xAA
         && has_nonzero_mbr_partition_or_boot(&header_buf[..512]);
 
-    // GPT header magic "EFI PART" at LBA 1 (offset 512 for 512-byte sectors, or 4096 for 4K sectors).
+    // GPT header magic "EFI PART" at LBA 1 (512-byte, 2048-byte CD/hybrid, or 4096-byte sectors).
     let has_gpt = (header_buf.len() >= 520 && &header_buf[512..520] == b"EFI PART")
+        || (header_buf.len() >= 2056 && &header_buf[2048..2056] == b"EFI PART")
         || (header_buf.len() >= 4104 && &header_buf[4096..4104] == b"EFI PART");
 
     // ISO9660 Primary Volume Descriptor at sector 16 (offset 32768): [0x01, 'C', 'D', '0', '0', '1']
