@@ -44,6 +44,9 @@ _start:
 /* Fixed offset 0x04 (address 0x7E04): 11-byte FAT 8.3 loader filename, patched by Rust */
 target_name:
     .ascii "BOOTMGR    "
+/* Fixed offset 0x0F (address 0x7E0F): target real-mode load segment (0x2000 for BOOTMGR/NTLDR/BGLINUX, 0x0060 for FreeDOS KERNEL.SYS) */
+target_load_seg:
+    .word LOAD_START_SEG
 
 stage2_main:
     /* fat_start_lba = BPB_HiddSec + BPB_RsvdSecCnt */
@@ -140,7 +143,8 @@ found_loader:
     shl eax, 16
     mov ax, word ptr [di + 26]
 
-    mov word ptr [load_seg], LOAD_START_SEG
+    mov bx, word ptr [target_load_seg]
+    mov word ptr [load_seg], bx
 
 load_cluster_loop:
     and eax, 0x0FFFFFFF
@@ -175,15 +179,17 @@ load_sector_loop:
     jmp load_cluster_loop
 
 load_done:
-    /* Restore BIOS boot register contract & transfer control to 2000:0000 */
+    /* Restore BIOS boot register contract (Windows BOOTMGR/NTLDR + FreeDOS KERNEL.SYS) */
     xor ax, ax
     mov ds, ax
     mov es, ax
     mov dl, byte ptr [BPB_DRV_NUM]
+    mov bl, dl                      /* FreeDOS KERNEL.SYS expects boot drive in BL */
+    mov bp, 0x7C00                  /* FreeDOS KERNEL.SYS expects BPB pointer in BP */
     mov si, word ptr [SAVED_MBR_SI]
-    .byte 0xEA
-    .word 0x0000
-    .word LOAD_START_SEG
+    push word ptr [target_load_seg]
+    push 0
+    .byte 0xCB                      /* 16-bit far return -> target_load_seg:0000 */
 
 /*
  * cluster_to_lba:

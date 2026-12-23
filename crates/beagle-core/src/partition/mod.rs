@@ -1,8 +1,11 @@
 pub mod bios;
 pub mod exfat;
+pub mod ext4;
 pub mod fat32;
 
-pub use bios::{BiosBootTarget, install_fat32_bios_vbr};
+pub use bios::{
+    BGLINUX_LOADER_BIN, BiosBootTarget, FREEDOS_STUB_KERNEL_BIN, install_fat32_bios_vbr,
+};
 
 use crate::device::DeviceHandle;
 use crate::{BeagleError, Result};

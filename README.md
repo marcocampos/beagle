@@ -7,6 +7,7 @@ A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux*
 - **`crates/beagle-core`** — Pure Rust library with zero terminal/UI coupling:
   - **Device discovery, hotplug & safety guardrails** (`macOS` natively via `IOKit` + `DiskArbitration` + `getfsstat` in ~9 ms with real-time hotplug callbacks + `/dev/rdiskN` + `F_NOCACHE`, with `diskutil` fallback; `Linux` via `/sys/block` + `/proc/mounts` + `umount2`/`BLKRRPART`/`BLKFLSBUF`; plus `MockBackend` for safe testing).
   - **USB bad-block & fake-capacity diagnostics** — Fast power-of-2 boundary & wrap-around fake-drive detector (`beagle check --mode quick`) plus multi-pass 100% surface bad-block scanner (`beagle check --mode full --passes 1..4`) with read/write throughput metrics.
+  - **Linux & utility USB modes** — Pure-Rust `ext4` persistence partition appender (`--persist-mib` / `--persist-label` supporting Ubuntu `writable` and Debian `persistence` + `/persistence.conf` on MBR and GPT hybrid ISOs), pure-x86 Legacy BIOS Linux `bzImage` bootloader (`BGLINUX.SYS`, 1.4 KiB) for non-hybrid ISOLINUX/SYSLINUX ISOs, and Legacy BIOS FreeDOS-compatible bootable USB mode (`beagle freedos`, with built-in DOS shell or upstream FreeDOS `KERNEL.SYS`).
   - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
   - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
   - **Windows bootable USB mode (UEFI & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB UEFI ESP** dual-partition mode (with Beagle's 9 KiB `#![no_std]` pure-Rust UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …) and XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
@@ -27,6 +28,15 @@ cargo build --release
 # Inspect an ISO or compressed disk image
 ./target/release/beagle inspect ~/Downloads/Win11_24H2_English_x64.iso
 ./target/release/beagle inspect ~/Downloads/ubuntu-24.04.iso --json
+
+# Flash a Linux hybrid ISO with an appended 4 GiB ext4 persistence partition (Ubuntu 'writable' / Debian 'persistence')
+sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --persist-mib 4096
+
+# Flash a non-hybrid Legacy BIOS Linux ISO (FAT32 + pure-x86 BGLINUX.SYS bzImage bootloader)
+sudo ./target/release/beagle flash --mode iso --bios older-linux.iso /dev/disk4
+
+# Create a Legacy BIOS FreeDOS-compatible bootable USB with motherboard BIOS flash tools
+sudo ./target/release/beagle freedos /dev/disk4 --copy ./BIOS_UPDATE/
 
 # Flash a Linux hybrid ISO or .img.xz (auto-selects raw mode + SHA-256 verify)
 sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --eject

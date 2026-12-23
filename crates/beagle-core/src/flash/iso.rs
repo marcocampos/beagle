@@ -5,6 +5,7 @@ use super::{FlashMode, FlashOptions, FlashReport, TargetSystem};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::inspect::FAT32_MAX_FILE_SIZE;
 use crate::image::{ArchiveEntry, ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive};
+use crate::linux_boot::{discover_linux_boot_entry, stage_non_hybrid_linux_bios};
 use crate::partition::exfat::ExFatBuilder;
 use crate::partition::fat32::{
     create_fat_file, ensure_dir_all, format_and_open_fat32, format_and_populate_uefi_esp,
@@ -70,6 +71,21 @@ pub fn flash_iso(
         });
     }
 
+    let has_bootmgr = entries
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case("bootmgr"));
+    let has_xp_setupldr = entries
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case("i386/setupldr.bin"));
+    let has_uefi_bootx64 = entries
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootx64.efi"));
+    let linux_boot_entry = if !has_bootmgr && !has_xp_setupldr {
+        discover_linux_boot_entry(&archive, &entries)
+    } else {
+        None
+    };
+
     // Resolve effective partition scheme & Legacy BIOS VBR target
     let effective_scheme = match (options.partition_scheme, options.target_system) {
         (Some(explicit), _) => explicit,
@@ -77,16 +93,10 @@ pub fn flash_iso(
         (None, TargetSystem::Bios) => PartitionScheme::Mbr,
         (None, TargetSystem::Auto) => match image.kind {
             ImageKind::WindowsXpIso => PartitionScheme::Mbr,
+            _ if linux_boot_entry.is_some() && !has_uefi_bootx64 => PartitionScheme::Mbr,
             _ => PartitionScheme::Gpt,
         },
     };
-
-    let has_bootmgr = entries
-        .iter()
-        .any(|e| e.path.eq_ignore_ascii_case("bootmgr"));
-    let has_xp_setupldr = entries
-        .iter()
-        .any(|e| e.path.eq_ignore_ascii_case("i386/setupldr.bin"));
 
     let bios_boot_target = if effective_scheme == PartitionScheme::Mbr
         && options.target_system != TargetSystem::Uefi
@@ -95,6 +105,8 @@ pub fn flash_iso(
             BiosBootTarget::WindowsBootmgr
         } else if has_xp_setupldr {
             BiosBootTarget::WindowsNtldr
+        } else if linux_boot_entry.is_some() {
+            BiosBootTarget::LinuxBzImage
         } else {
             BiosBootTarget::None
         }
@@ -457,6 +469,36 @@ pub fn flash_iso(
         });
     }
 
+    // Non-hybrid Legacy BIOS Linux ISO staging:
+    // Stage BGLINUX.SYS, BGLINUX.CFG, BGLKERN.BIN, and optional BGLINIT.IMG so our
+    // Stage-2 FAT32 VBR boots the Linux kernel directly without external Syslinux blobs.
+    if bios_boot_target == BiosBootTarget::LinuxBzImage
+        && let Some(ref linux_entry) = linux_boot_entry
+    {
+        let (staged_bytes, staged_expected) =
+            stage_non_hybrid_linux_bios(&archive, &entries, linux_entry, &fs, cancel)?;
+        bytes_written += staged_bytes;
+        if options.verify {
+            for ef in staged_expected {
+                let key = ef.path.to_ascii_lowercase();
+                if let Some(slot) = expected_files
+                    .iter_mut()
+                    .find(|x| x.path.to_ascii_lowercase() == key)
+                {
+                    *slot = ef;
+                } else {
+                    expected_files.push(ef);
+                }
+            }
+        }
+        progress.on_event(ProgressEvent::Warning {
+            message: format!(
+                "Staged Legacy BIOS Linux bzImage bootloader (kernel='{}', initrd={:?}, {} bytes)",
+                linux_entry.kernel_path, linux_entry.initrd_path, staged_bytes
+            ),
+        });
+    }
+
     // 4. Cleanly unmount FAT32 volume before patching raw VBR boot sectors
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Flushing,
@@ -495,6 +537,7 @@ pub fn flash_iso(
         bytes_written,
         files_extracted: Some(files_done),
         wim_parts_created,
+        persistence_bytes: None,
         sha256: None,
         verified,
         elapsed_ms: 0,
@@ -721,6 +764,7 @@ fn flash_iso_exfat(
         bytes_written,
         files_extracted: Some(files_done),
         wim_parts_created: None,
+        persistence_bytes: None,
         sha256: None,
         verified,
         elapsed_ms: 0,

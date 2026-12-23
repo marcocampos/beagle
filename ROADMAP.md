@@ -11,12 +11,9 @@ A backlog of proposed features and enhancements to build on top of the current `
 - [x] **Windows XP USB Boot Hardening** — Implemented `migrate.inf` drive-letter pinning (`\DosDevices\U:` via exact 12-byte MBR signature + partition byte offset so internal disk keeps `C:`) and USB boot-start driver injection (`usbehci`, `usbohci`, `usbuhci`, `usbhub`, `usbstor`) into `[BootBusExtenders.Load]` / `[BootBusExtenders]` in `TXTSETUP.SIF`. Verified live in QEMU Legacy BIOS.
 
 ## 2. Linux & Utility Image Enhancements
-- [ ] **Live Linux Persistent Storage (`--persist-mib`)**
-  - Rufus-style persistent partition (`writable` / `casper-rw` ext4) appended after flashing Ubuntu/Debian live ISOs so settings and packages persist across reboots.
-- [ ] **Non-Hybrid Legacy BIOS Linux ISOs**
-  - Support Syslinux/ISOLINUX installation onto FAT32 for older non-hybrid Linux ISOs.
-- [ ] **FreeDOS Bootable USB Mode**
-  - Create minimal Legacy BIOS FreeDOS USB sticks for motherboard/firmware flashing tools.
+- [x] **Live Linux Persistent Storage (`--persist-mib`)** — Implemented pure-Rust `ext4` formatter (`partition/ext4.rs`) and hybrid MBR/GPT persistence partition appender (`--persist-mib`, `--persist-label`, auto-creating `writable` for Ubuntu or `persistence` with `/persistence.conf` for Debian/Kali). Verified live in QEMU UEFI.
+- [x] **Non-Hybrid Legacy BIOS Linux ISOs** — Implemented ISOLINUX/SYSLINUX config parser (`linux_boot.rs`) and a pure-x86 1.4 KiB FAT32 Linux `bzImage` + `initrd` bootloader (`BGLINUX.SYS` via BIOS `INT 15h AH=87h`) loaded by Beagle's Stage-2 VBR. Verified live in QEMU Legacy BIOS.
+- [x] **FreeDOS Bootable USB Mode** — Implemented `beagle freedos` (`freedos.rs`), FreeDOS-compatible Stage-2 FAT32 VBR (`KERNEL.SYS @ 0060:0000`, `BL=drive`, `BP=0x7C00`), built-in pure-x86 interactive DOS utility shell (`freedos_stub.S`), `--freedos-dir` support for upstream FreeDOS, and `--copy` for BIOS/firmware flashers. Verified live in QEMU Legacy BIOS.
 
 ## 3. Verification, Diagnostics & Platform Hardening
 - [x] **ISO-Mode File Verification** — Implemented full read-back SHA-256 verification of all extracted/generated/staged files and `.swm` split WIM parts on the target FAT32/exFAT volume (enabled by default; `--no-verify` to opt out).

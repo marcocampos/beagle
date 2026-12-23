@@ -2,6 +2,7 @@ use super::verify::{format_sha256_hex, verify_raw_device};
 use super::{FlashMode, FlashOptions, FlashReport};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::{ImageInfo, open_image_stream};
+use crate::partition::ext4::append_linux_persistence_partition;
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use sha2::{Digest, Sha256};
@@ -131,6 +132,60 @@ pub fn flash_raw(
         false
     };
 
+    // Optional Live Linux persistent ext4 partition appended after the hybrid ISO
+    let persistence_bytes = if let Some(persist_mib) = options.persist_mib {
+        cancel.check()?;
+        let vol_lower = image
+            .volume_label
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let file_lower = image
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_debian_like = vol_lower.contains("debian")
+            || vol_lower.contains("kali")
+            || file_lower.contains("debian")
+            || file_lower.contains("kali");
+
+        let label = options.persist_label.clone().unwrap_or_else(|| {
+            if is_debian_like {
+                "persistence".to_string()
+            } else {
+                "writable".to_string()
+            }
+        });
+        let write_debian_conf = is_debian_like || label.eq_ignore_ascii_case("persistence");
+
+        progress.on_event(ProgressEvent::StageChanged {
+            stage: FlashStage::Formatting,
+            message: format!(
+                "Creating ext4 persistence partition '{}' ({})",
+                label,
+                if persist_mib == 0 {
+                    "remaining free space".to_string()
+                } else {
+                    format!("{persist_mib} MiB")
+                }
+            ),
+        });
+
+        let mut rw = backend.open_rw(device)?;
+        let persist_layout = append_linux_persistence_partition(
+            &mut *rw,
+            bytes_written,
+            persist_mib,
+            &label,
+            write_debian_conf,
+        )?;
+        rw.sync_all_data()?;
+        Some(persist_layout.byte_length)
+    } else {
+        None
+    };
+
     Ok(FlashReport {
         device: device.clone(),
         image: image.clone(),
@@ -141,6 +196,7 @@ pub fn flash_raw(
         bytes_written,
         files_extracted: None,
         wim_parts_created: None,
+        persistence_bytes,
         sha256: Some(expected_hash),
         verified,
         elapsed_ms: 0,

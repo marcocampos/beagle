@@ -62,6 +62,14 @@ pub struct FlashOptions {
     /// Optional Windows 10/11 unattended installation & bypass options (`autounattend.xml`).
     #[serde(default)]
     pub windows_unattend: WindowsUnattendOptions,
+    /// Optional Live Linux persistent ext4 partition size in MiB appended after raw hybrid ISO flashing
+    /// (`Some(0)` uses all remaining free space on the USB drive; `None` disables persistence).
+    #[serde(default)]
+    pub persist_mib: Option<u64>,
+    /// Optional ext4 volume label for the persistence partition (defaults to `"persistence"` for
+    /// Debian/Kali ISOs with `/persistence.conf`, or `"writable"` for Ubuntu/others).
+    #[serde(default)]
+    pub persist_label: Option<String>,
 }
 
 impl Default for FlashOptions {
@@ -78,6 +86,8 @@ impl Default for FlashOptions {
             iso_filesystem: IsoFilesystem::Auto,
             uefi_esp_efi_override: None,
             windows_unattend: WindowsUnattendOptions::default(),
+            persist_mib: None,
+            persist_label: None,
         }
     }
 }
@@ -94,6 +104,7 @@ pub struct FlashReport {
     pub bytes_written: u64,
     pub files_extracted: Option<usize>,
     pub wim_parts_created: Option<usize>,
+    pub persistence_bytes: Option<u64>,
     pub sha256: Option<String>,
     pub verified: bool,
     pub elapsed_ms: u64,

@@ -1841,3 +1841,350 @@ fn disk_check_detects_counterfeit_wrap_around_and_silent_drop_and_bit_flip() {
     assert_eq!(flip_rep.bad_blocks[0].offset_bytes, 2 * 1024 * 1024);
     assert_eq!(flip_rep.bad_blocks[0].kind, BadBlockKind::BitCorruption);
 }
+
+#[test]
+fn ext4_formatter_and_hybrid_persistence_partition_mbr_and_gpt() {
+    use beagle_core::partition::ext4::{LINUX_FILESYSTEM_DATA_GUID, append_linux_persistence_partition};
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Test hybrid MBR Linux ISO -> appends type 0x83 ext4 'persistence' with /persistence.conf
+    let mbr_iso_path = dir.path().join("debian_live.iso");
+    let mut iso_bytes = vec![0u8; 4 * 1024 * 1024];
+    // Synthetic hybrid MBR partition 0 covering 4 MiB
+    iso_bytes[446] = 0x80;
+    iso_bytes[450] = 0x17;
+    iso_bytes[454..458].copy_from_slice(&0u32.to_le_bytes());
+    iso_bytes[458..462].copy_from_slice(&8192u32.to_le_bytes());
+    iso_bytes[510] = 0x55;
+    iso_bytes[511] = 0xAA;
+    // ISO9660 PVD at sector 16 so inspect_image sees HybridIso
+    let pvd = 16 * 2048;
+    iso_bytes[pvd] = 1;
+    iso_bytes[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+    iso_bytes[pvd + 6] = 1;
+    iso_bytes[pvd + 40..pvd + 50].copy_from_slice(b"DEBIAN_13 ");
+    fs::write(&mbr_iso_path, &iso_bytes).unwrap();
+
+    let usb_path = dir.path().join("usb_persist_mbr.bin");
+    let mock = MockDevice::create("usb_pmbr", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let opts = FlashOptions {
+        mode: FlashMode::Auto,
+        persist_mib: Some(24),
+        verify: true,
+        ..FlashOptions::default()
+    };
+    let report = FlashEngine::new(&backend)
+        .flash(&mbr_iso_path, "usb_pmbr", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(report.verified);
+    assert_eq!(report.persistence_bytes, Some(24 * 1024 * 1024));
+
+    // Verify MBR slot 1 has type 0x83 and points to a valid ext4 superblock labeled 'persistence'
+    let mut raw = File::open(&usb_path).unwrap();
+    let mut mbr = [0u8; 512];
+    raw.read_exact(&mut mbr).unwrap();
+    assert_eq!(mbr[446 + 16 + 4], 0x83);
+    let p_start = u32::from_le_bytes(mbr[446 + 16 + 8..446 + 16 + 12].try_into().unwrap()) as u64;
+    let mut sb = [0u8; 1024];
+    raw.seek(SeekFrom::Start(p_start * 512 + 1024)).unwrap();
+    raw.read_exact(&mut sb).unwrap();
+    assert_eq!(u16::from_le_bytes([sb[0x38], sb[0x39]]), 0xEF53); // ext4 magic
+    assert_eq!(&sb[0x78..0x78 + 11], b"persistence");
+
+    // 2. Test hybrid GPT disk -> appends Linux Filesystem Data GUID entry + relocates backup GPT
+    let gpt_path = dir.path().join("usb_persist_gpt.bin");
+    let mock_gpt = MockDevice::create("usb_pgpt", &gpt_path, 64 * 1024 * 1024).unwrap();
+    let gpt_backend = MockBackend::new(vec![mock_gpt.clone()]);
+    {
+        let mut h = gpt_backend.open_rw(&mock_gpt.info).unwrap();
+        // Create initial GPT spanning only the first 8 MiB (like a flashed Ubuntu ISO)
+        let small = beagle_core::partition::create_single_partition(
+            &mut *h,
+            PartitionScheme::Gpt,
+            "UBUNTU",
+        )
+        .unwrap();
+        // Shrink GPT entry 0 end_lba to 16383 (8 MiB) so remaining 56 MiB is free
+        h.seek(SeekFrom::Start(2 * 512 + 40)).unwrap();
+        h.write_all(&16383u64.to_le_bytes()).unwrap();
+        let _ = small;
+
+        let persist =
+            append_linux_persistence_partition(&mut *h, 8 * 1024 * 1024, 32, "writable", false)
+                .unwrap();
+        assert_eq!(persist.byte_length, 32 * 1024 * 1024);
+        h.sync_all_data().unwrap();
+    }
+
+    let mut graw = File::open(&gpt_path).unwrap();
+    graw.seek(SeekFrom::Start(2 * 512 + 128)).unwrap();
+    let mut entry1 = [0u8; 128];
+    graw.read_exact(&mut entry1).unwrap();
+    assert_eq!(&entry1[0..16], &LINUX_FILESYSTEM_DATA_GUID.to_bytes_le());
+    let g_start = u64::from_le_bytes(entry1[32..40].try_into().unwrap());
+    let mut gsb = [0u8; 1024];
+    graw.seek(SeekFrom::Start(g_start * 512 + 1024)).unwrap();
+    graw.read_exact(&mut gsb).unwrap();
+    assert_eq!(u16::from_le_bytes([gsb[0x38], gsb[0x39]]), 0xEF53);
+    assert_eq!(&gsb[0x78..0x78 + 8], b"writable");
+}
+
+#[test]
+fn syslinux_cfg_parser_and_non_hybrid_linux_bios_staging() {
+    use beagle_core::linux_boot::{build_bglinux_cfg, parse_syslinux_cfg};
+    use beagle_core::partition::bios::{
+        BGLINUX_LOADER_BIN, STAGE2_LOAD_SEG_OFFSET, STAGE2_TARGET_NAME_OFFSET,
+    };
+
+    // 1. Unit-test ISOLINUX / SYSLINUX config parsing
+    let cfg_text = r#"
+        UI vesamenu.c32
+        DEFAULT live
+        LABEL memtest
+            KERNEL /boot/memtest.bin
+        LABEL live
+            KERNEL /boot/vmlinuz-lts
+            INITRD /boot/initramfs-lts
+            APPEND modules=loop,squashfs quiet console=tty0
+    "#;
+    let parsed = parse_syslinux_cfg(cfg_text, "boot/syslinux").unwrap();
+    assert_eq!(parsed.label, "live");
+    assert_eq!(parsed.kernel_path, "boot/vmlinuz-lts");
+    assert_eq!(parsed.initrd_path.as_deref(), Some("boot/initramfs-lts"));
+    assert!(parsed.cmdline.contains("modules=loop,squashfs"));
+
+    let bin_cfg = build_bglinux_cfg(true, &parsed.cmdline, 0x0400_0000);
+    assert_eq!(&bin_cfg[0..4], b"BGLX");
+    assert_eq!(&bin_cfg[4..15], b"BGLKERN BIN");
+    assert_eq!(&bin_cfg[15..26], b"BGLINIT IMG");
+
+    // 2. End-to-end non-hybrid Linux ISO extraction & Stage-2 VBR verification
+    let dir = TempDir::new().unwrap();
+    let iso_path = dir.path().join("nonhybrid_linux.iso");
+    let fake_vmlinuz = b"FAKE_LINUX_BZIMAGE_PAYLOAD_DATA";
+    let fake_initrd = b"FAKE_INITRD_CPIO_GZ_PAYLOAD";
+    let iso_cfg = b"DEFAULT linux\nLABEL linux\n  KERNEL /vmlinuz\n  APPEND initrd=/initrd.gz quiet\n";
+
+    // Build minimal ISO9660 with root vmlinuz, initrd.gz, and syslinux.cfg (no hybrid MBR)
+    let iso_bytes = build_synthetic_iso9660_files(
+        "TINYLINUX",
+        &[
+            ("SYSLINUX.CFG", iso_cfg),
+            ("VMLINUZ", fake_vmlinuz),
+            ("INITRD.GZ", fake_initrd),
+        ],
+    );
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    let usb_path = dir.path().join("usb_nonhybrid.bin");
+    let mock = MockDevice::create("usb_nh", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let report = FlashEngine::new(&backend)
+        .flash(
+            &iso_path,
+            "usb_nh",
+            &FlashOptions::default(),
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(report.verified);
+    assert_eq!(report.partition_scheme, Some(PartitionScheme::Mbr));
+    assert_eq!(report.bios_boot_target, BiosBootTarget::LinuxBzImage);
+
+    // Check Stage-2 VBR target name & load segment
+    let mut raw = File::open(&usb_path).unwrap();
+    let mut mbr = [0u8; 512];
+    raw.read_exact(&mut mbr).unwrap();
+    let start_lba = u32::from_le_bytes(mbr[454..458].try_into().unwrap()) as u64;
+    let sectors = u32::from_le_bytes(mbr[458..462].try_into().unwrap()) as u64;
+    raw.seek(SeekFrom::Start((start_lba + 2) * 512)).unwrap();
+    let mut stage2 = [0u8; 512];
+    raw.read_exact(&mut stage2).unwrap();
+    assert_eq!(
+        &stage2[STAGE2_TARGET_NAME_OFFSET..STAGE2_TARGET_NAME_OFFSET + 11],
+        b"BGLINUX SYS"
+    );
+    assert_eq!(
+        u16::from_le_bytes(
+            stage2[STAGE2_LOAD_SEG_OFFSET..STAGE2_LOAD_SEG_OFFSET + 2]
+                .try_into()
+                .unwrap()
+        ),
+        0x2000
+    );
+
+    // Confirm BGLINUX.SYS, BGLINUX.CFG, BGLKERN.BIN, BGLINIT.IMG on FAT32
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Mbr,
+        sector_size: 512,
+        start_lba,
+        sector_count: sectors,
+        byte_offset: start_lba * 512,
+        byte_length: sectors * 512,
+        mbr_disk_signature: None,
+    };
+    let mut handle = backend.open_ro(&mock.info).unwrap();
+    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let mut got_loader = Vec::new();
+    fat.root_dir()
+        .open_file("BGLINUX.SYS")
+        .unwrap()
+        .read_to_end(&mut got_loader)
+        .unwrap();
+    assert_eq!(got_loader, BGLINUX_LOADER_BIN);
+}
+
+#[test]
+fn freedos_usb_creation_builtin_shell_and_extra_files() {
+    use beagle_core::partition::bios::{
+        FREEDOS_STUB_KERNEL_BIN, STAGE2_LOAD_SEG_OFFSET, STAGE2_TARGET_NAME_OFFSET,
+    };
+    use beagle_core::{FreeDosOptions, create_freedos_usb};
+
+    let dir = TempDir::new().unwrap();
+    let extra_tool = dir.path().join("FLASHBIOS.ROM");
+    fs::write(&extra_tool, b"ROM_IMAGE_PAYLOAD_XYZ").unwrap();
+
+    let usb_path = dir.path().join("usb_freedos.bin");
+    let mock = MockDevice::create("usb_dos", &usb_path, 48 * 1024 * 1024).unwrap();
+    let backend = MockBackend::new(vec![mock.clone()]);
+
+    let opts = FreeDosOptions {
+        volume_label: "BIOS_FLASH".into(),
+        extra_paths: vec![extra_tool],
+        verify: true,
+        ..Default::default()
+    };
+    let report = create_freedos_usb(&backend, "usb_dos", &opts, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(report.verified);
+    assert!(report.used_builtin_shell);
+    assert_eq!(report.files_written, 3); // KERNEL.SYS, README.TXT, FLASHBIOS.ROM
+
+    let mut raw = File::open(&usb_path).unwrap();
+    let mut mbr = [0u8; 512];
+    raw.read_exact(&mut mbr).unwrap();
+    let start_lba = u32::from_le_bytes(mbr[454..458].try_into().unwrap()) as u64;
+    let sectors = u32::from_le_bytes(mbr[458..462].try_into().unwrap()) as u64;
+    raw.seek(SeekFrom::Start((start_lba + 2) * 512)).unwrap();
+    let mut stage2 = [0u8; 512];
+    raw.read_exact(&mut stage2).unwrap();
+    assert_eq!(
+        &stage2[STAGE2_TARGET_NAME_OFFSET..STAGE2_TARGET_NAME_OFFSET + 11],
+        b"KERNEL  SYS"
+    );
+    assert_eq!(
+        u16::from_le_bytes(
+            stage2[STAGE2_LOAD_SEG_OFFSET..STAGE2_LOAD_SEG_OFFSET + 2]
+                .try_into()
+                .unwrap()
+        ),
+        0x0060
+    );
+
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Mbr,
+        sector_size: 512,
+        start_lba,
+        sector_count: sectors,
+        byte_offset: start_lba * 512,
+        byte_length: sectors * 512,
+        mbr_disk_signature: None,
+    };
+    let mut handle = backend.open_ro(&mock.info).unwrap();
+    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let mut got_kern = Vec::new();
+    fat.root_dir()
+        .open_file("KERNEL.SYS")
+        .unwrap()
+        .read_to_end(&mut got_kern)
+        .unwrap();
+    assert_eq!(got_kern, FREEDOS_STUB_KERNEL_BIN);
+
+    let mut got_rom = Vec::new();
+    fat.root_dir()
+        .open_file("FLASHBIOS.ROM")
+        .unwrap()
+        .read_to_end(&mut got_rom)
+        .unwrap();
+    assert_eq!(got_rom, b"ROM_IMAGE_PAYLOAD_XYZ");
+}
+
+fn build_synthetic_iso9660_files(volume_label: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    const SEC: usize = 2048;
+    let root_lba: u32 = 18;
+    let mut next_lba: u32 = 19;
+
+    let mut root_dir = Vec::new();
+    let push_dir_rec = |dir: &mut Vec<u8>, name: &[u8], lba: u32, size: u32, flags: u8| {
+        let rec_len = (33 + name.len() + if name.len().is_multiple_of(2) { 1 } else { 0 }) as u8;
+        let mut rec = vec![0u8; rec_len as usize];
+        rec[0] = rec_len;
+        rec[2..6].copy_from_slice(&lba.to_le_bytes());
+        rec[6..10].copy_from_slice(&lba.to_be_bytes());
+        rec[10..14].copy_from_slice(&size.to_le_bytes());
+        rec[14..18].copy_from_slice(&size.to_be_bytes());
+        rec[25] = flags;
+        rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+        rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+        rec[32] = name.len() as u8;
+        rec[33..33 + name.len()].copy_from_slice(name);
+        dir.extend_from_slice(&rec);
+    };
+
+    push_dir_rec(&mut root_dir, &[0x00], root_lba, SEC as u32, 0x02);
+    push_dir_rec(&mut root_dir, &[0x01], root_lba, SEC as u32, 0x02);
+
+    let mut placed = Vec::new();
+    for &(name, data) in files {
+        let iso_name = format!("{name};1");
+        let lba = next_lba;
+        let secs = data.len().max(1).div_ceil(SEC) as u32;
+        next_lba += secs;
+        push_dir_rec(&mut root_dir, iso_name.as_bytes(), lba, data.len() as u32, 0x00);
+        placed.push((lba, data));
+    }
+
+    let total_secs = next_lba as usize;
+    let mut iso = vec![0u8; total_secs * SEC];
+
+    // Primary Volume Descriptor at LBA 16
+    let pvd = &mut iso[16 * SEC..17 * SEC];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    let lbl = volume_label.as_bytes();
+    pvd[40..40 + lbl.len().min(32)].copy_from_slice(&lbl[..lbl.len().min(32)]);
+    pvd[80..84].copy_from_slice(&(total_secs as u32).to_le_bytes());
+    pvd[84..88].copy_from_slice(&(total_secs as u32).to_be_bytes());
+    pvd[128..130].copy_from_slice(&(SEC as u16).to_le_bytes());
+    pvd[130..132].copy_from_slice(&(SEC as u16).to_be_bytes());
+    // Root directory record at offset 156 (34 bytes)
+    pvd[156] = 34;
+    pvd[158..162].copy_from_slice(&root_lba.to_le_bytes());
+    pvd[162..166].copy_from_slice(&root_lba.to_be_bytes());
+    pvd[166..170].copy_from_slice(&(SEC as u32).to_le_bytes());
+    pvd[170..174].copy_from_slice(&(SEC as u32).to_be_bytes());
+    pvd[181] = 0x02;
+    pvd[188] = 1;
+
+    // Terminator at LBA 17
+    iso[17 * SEC] = 255;
+    iso[17 * SEC + 1..17 * SEC + 6].copy_from_slice(b"CD001");
+    iso[17 * SEC + 6] = 1;
+
+    // Write root directory at LBA 18
+    iso[root_lba as usize * SEC..root_lba as usize * SEC + root_dir.len()]
+        .copy_from_slice(&root_dir);
+
+    for (lba, data) in placed {
+        iso[lba as usize * SEC..lba as usize * SEC + data.len()].copy_from_slice(data);
+    }
+
+    iso
+}

@@ -2,8 +2,9 @@ use beagle_core::device::MockBackend;
 use beagle_core::{
     BiosBootTarget, CancelToken, DeviceBackend, DeviceEvent, DeviceFilter, DeviceSafetyPolicy,
     DiskCheckMode, DiskCheckOptions, DiskChecker, FlashEngine, FlashMode, FlashOptions,
-    FlashStage, FnProgress, IsoFilesystem, MockDevice, PartitionScheme, ProgressEvent,
-    TargetSystem, WindowsUnattendOptions, default_backend, inspect_image,
+    FlashStage, FnProgress, FreeDosOptions, IsoFilesystem, MockDevice, PartitionScheme,
+    ProgressEvent, TargetSystem, WindowsUnattendOptions, create_freedos_usb, default_backend,
+    inspect_image,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -103,6 +104,41 @@ enum Commands {
         /// Windows 11 preset: enable --win-bypass-hw, --win-bypass-msa, --win-disable-privacy, and --win-disable-bitlocker
         #[arg(long)]
         win_defaults: bool,
+        /// Live Linux: append an ext4 persistence partition of SIZE_MIB MiB after hybrid ISO flashing (0 = all remaining free space)
+        #[arg(long)]
+        persist_mib: Option<u64>,
+        /// Live Linux: custom ext4 persistence volume label (defaults to 'writable' for Ubuntu or 'persistence' for Debian/Kali)
+        #[arg(long)]
+        persist_label: Option<String>,
+    },
+    /// Create a Legacy BIOS FreeDOS-compatible bootable USB drive (for BIOS/firmware flashing tools)
+    Freedos {
+        /// Target whole block device (e.g., /dev/disk4 on macOS, /dev/sdb on Linux)
+        target: String,
+        /// FAT32 volume label (up to 11 ASCII chars)
+        #[arg(long, default_value = "BEAGLE_DOS")]
+        label: String,
+        /// Optional directory containing upstream FreeDOS KERNEL.SYS & COMMAND.COM (defaults to built-in DOS shell)
+        #[arg(long)]
+        freedos_dir: Option<PathBuf>,
+        /// Extra files or directories (e.g. motherboard BIOS flashers) to copy onto the USB root
+        #[arg(long = "copy")]
+        extra_paths: Vec<PathBuf>,
+        /// Skip read-back SHA-256 verification
+        #[arg(long)]
+        no_verify: bool,
+        /// Eject the device after creation completes
+        #[arg(long)]
+        eject: bool,
+        /// Skip interactive destructive-write confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Allow targeting non-removable/virtual devices (DANGEROUS; still blocks OS root mounts)
+        #[arg(long)]
+        allow_unsafe: bool,
+        /// Create a file-backed virtual USB image of SIZE_MIB MiB (for VM/QEMU testing; no root needed)
+        #[arg(long)]
+        virtual_size: Option<u64>,
     },
     /// Test a USB drive for counterfeit/fake capacity or bad flash blocks (DESTRUCTIVE)
     Check {
@@ -363,6 +399,8 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             win_disable_privacy,
             win_disable_bitlocker,
             win_defaults,
+            persist_mib,
+            persist_label,
         } => {
             let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
                 if let Some(size_mib) = virtual_size {
@@ -424,6 +462,8 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 iso_filesystem: fs.into(),
                 uefi_esp_efi_override: uefi_esp_efi,
                 windows_unattend,
+                persist_mib,
+                persist_label,
                 ..FlashOptions::default()
             };
 
@@ -540,6 +580,105 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 if let Some(hash) = report.sha256 {
                     println!("SHA-256: {hash}");
                 }
+                if let Some(pbytes) = report.persistence_bytes {
+                    println!("Persistence ext4 partition: {}", format_bytes(pbytes));
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Freedos {
+            target,
+            label,
+            freedos_dir,
+            extra_paths,
+            no_verify,
+            eject,
+            yes,
+            allow_unsafe,
+            virtual_size,
+        } => {
+            let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
+                if let Some(size_mib) = virtual_size {
+                    let bytes = size_mib.saturating_mul(1024 * 1024);
+                    let mock = MockDevice::create("virtual0", &target, bytes)?;
+                    (Box::new(MockBackend::new(vec![mock])), "virtual0".to_string())
+                } else {
+                    (default_backend(), target.clone())
+                };
+            let device = backend.resolve_device(&resolved_target)?;
+            let safety = DeviceSafetyPolicy {
+                allow_unsafe_target: allow_unsafe,
+            };
+            safety.validate_target(&device)?;
+
+            if !yes && !cli.json && virtual_size.is_none() {
+                println!("WARNING: ALL DATA ON THE TARGET DEVICE WILL BE PERMANENTLY ERASED!");
+                println!(
+                    "  Target device: {} ({}, {}, {})",
+                    device.device_path.display(),
+                    device.name,
+                    format_bytes(device.size_bytes),
+                    device.bus_type
+                );
+                print!("Type 'yes' to continue: ");
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                if input.trim() != "yes" {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+
+            let opts = FreeDosOptions {
+                volume_label: label,
+                freedos_dir,
+                extra_paths,
+                verify: !no_verify,
+                eject,
+                safety,
+            };
+            let cancel = CancelToken::new();
+            let reporter = FnProgress(|event: ProgressEvent| {
+                if cli.json {
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        println!("{line}");
+                    }
+                    return;
+                }
+                match event {
+                    ProgressEvent::StageChanged { stage, message } => {
+                        if stage == FlashStage::Completed {
+                            println!("✓ {message}");
+                        } else {
+                            println!("→ {message}");
+                        }
+                    }
+                    ProgressEvent::Warning { message } => eprintln!("⚠ {message}"),
+                    _ => {}
+                }
+            });
+
+            let report = create_freedos_usb(
+                backend.as_ref(),
+                &resolved_target,
+                &opts,
+                &reporter,
+                &cancel,
+            )?;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Done in {:.2}s — created FreeDOS USB '{}' ({} files, {}){}",
+                    report.elapsed_ms as f64 / 1000.0,
+                    report.volume_label,
+                    report.files_written,
+                    format_bytes(report.bytes_written),
+                    if report.verified { " [verified]" } else { "" }
+                );
             }
             Ok(())
         }

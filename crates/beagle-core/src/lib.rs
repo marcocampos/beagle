@@ -2,7 +2,9 @@ pub mod device;
 pub mod diagnostics;
 pub mod error;
 pub mod flash;
+pub mod freedos;
 pub mod image;
+pub mod linux_boot;
 pub mod partition;
 pub mod progress;
 pub mod windows;
@@ -16,6 +18,7 @@ pub use diagnostics::{
 };
 pub use error::{BeagleError, Result};
 pub use flash::{FlashEngine, FlashMode, FlashOptions, FlashReport, TargetSystem};
+pub use freedos::{FreeDosOptions, FreeDosReport, create_freedos_usb};
 pub use image::{CompressionFormat, ImageInfo, ImageKind, inspect_image};
 pub use partition::{
     BiosBootTarget, DualPartitionLayout, IsoFilesystem, PartitionScheme, PartitionSpec,
