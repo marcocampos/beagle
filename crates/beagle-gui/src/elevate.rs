@@ -1,9 +1,10 @@
 use beagle_core::{
     CancelToken, DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker,
-    DownloadOptions, DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashReport, FlashStage,
-    FnProgress, FreeDosOptions, FreeDosReport, IsoDownloader, IsoFilesystem, MultiBootInitOptions,
-    MultiBootReport, PartitionScheme, ProgressEvent, TargetSystem, add_multiboot_iso,
-    create_freedos_usb, default_backend, init_multiboot_usb,
+    DownloadOptions, DownloadQuery, FileChecksums, FlashEngine, FlashMode, FlashOptions,
+    FlashReport, FlashStage, FnProgress, FreeDosOptions, FreeDosReport, IsoDownloader,
+    IsoFilesystem, MultiBootInitOptions, MultiBootReport, PartitionScheme, ProgressEvent,
+    TargetSystem, add_multiboot_iso, compute_file_checksums, create_freedos_usb, default_backend,
+    init_multiboot_usb,
 };
 use eframe::egui;
 use std::fs;
@@ -48,6 +49,20 @@ pub enum GuiJob {
         verify: bool,
         allow_unsafe: bool,
     },
+    DownloadAndFlash {
+        query: DownloadQuery,
+        dl_dir: PathBuf,
+        target: String,
+        options: FlashOptions,
+    },
+}
+
+/// Progress/completion updates for the async `#` Checksum modal.
+#[derive(Debug, Clone)]
+pub enum ChecksumUpdate {
+    Progress(f32),
+    Done(FileChecksums),
+    Failed(String),
 }
 
 /// Status updates streamed from the background job worker back to the GUI thread.
@@ -265,6 +280,42 @@ pub fn build_cli_args(job: &GuiJob) -> Vec<String> {
             args.push(target.clone());
             args.push(iso.to_string_lossy().into_owned());
         }
+        GuiJob::DownloadAndFlash {
+            query,
+            dl_dir,
+            target,
+            options,
+        } => {
+            args.push("flash".into());
+            args.push("--yes".into());
+            if !options.verify {
+                args.push("--no-verify".into());
+            }
+            if options.eject {
+                args.push("--eject".into());
+            }
+            if options.safety.allow_unsafe_target {
+                args.push("--allow-unsafe".into());
+            }
+            if let Some(ref v) = query.variant {
+                args.push("--dl-variant".into());
+                args.push(v.clone());
+            }
+            if let Some(ref ver) = query.version {
+                args.push("--dl-version".into());
+                args.push(ver.clone());
+            }
+            args.push("--dl-arch".into());
+            args.push(query.arch.as_str().into());
+            if let Some(ref lang) = query.language {
+                args.push("--dl-lang".into());
+                args.push(lang.clone());
+            }
+            args.push("--dl-dir".into());
+            args.push(dl_dir.to_string_lossy().into_owned());
+            args.push(format!("download:{}", query.distro.as_str()));
+            args.push(target.clone());
+        }
     }
     args
 }
@@ -416,6 +467,52 @@ fn run_in_process(job: &GuiJob, cancel: &CancelToken, send: &(dyn Fn(JobUpdate) 
             ) {
                 Ok(rep) => {
                     let (summary, detail) = format_multiboot_report(&rep);
+                    send(JobUpdate::Finished {
+                        summary,
+                        detail,
+                        passed: true,
+                    });
+                }
+                Err(e) => send(JobUpdate::Failed(e.to_string())),
+            }
+        }
+        GuiJob::DownloadAndFlash {
+            query,
+            dl_dir,
+            target,
+            options,
+        } => {
+            let downloader = IsoDownloader::new();
+            let release = match downloader.resolve(query) {
+                Ok(rel) => rel,
+                Err(e) => {
+                    send(JobUpdate::Failed(e.to_string()));
+                    return;
+                }
+            };
+            let dl_opts = DownloadOptions {
+                output_dir: dl_dir.clone(),
+                output_path: None,
+                resume: true,
+                verify_sha256: options.verify,
+                overwrite: false,
+            };
+            let dl_rep = match downloader.download(&release, &dl_opts, &reporter, cancel) {
+                Ok(r) => r,
+                Err(e) => {
+                    send(JobUpdate::Failed(e.to_string()));
+                    return;
+                }
+            };
+            match FlashEngine::new(backend.as_ref()).flash(
+                &dl_rep.output_path,
+                target,
+                options,
+                &reporter,
+                cancel,
+            ) {
+                Ok(rep) => {
+                    let (summary, detail) = format_flash_report(&rep);
                     send(JobUpdate::Finished {
                         summary,
                         detail,
@@ -623,7 +720,7 @@ fn emit_final_json_report(job: &GuiJob, all_output: &str, send: &dyn Fn(JobUpdat
     if let Some(json_start) = all_output.rfind("\n{\n") {
         let tail = &all_output[json_start + 1..];
         match job {
-            GuiJob::Flash { .. } => {
+            GuiJob::Flash { .. } | GuiJob::DownloadAndFlash { .. } => {
                 if let Ok(rep) = serde_json::from_str::<FlashReport>(tail) {
                     let (summary, detail) = format_flash_report(&rep);
                     send(JobUpdate::Finished {
@@ -875,6 +972,41 @@ pub fn spawn_download_job(
             }
             Err(e) => send(JobUpdate::Failed(e.to_string())),
         }
+    });
+}
+
+/// Computes MD5, SHA-1, SHA-256, and SHA-512 for `path` on a background thread.
+pub fn spawn_checksum_job(
+    path: PathBuf,
+    cancel: CancelToken,
+    tx: Sender<ChecksumUpdate>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let reporter = FnProgress(|ev| {
+            if let ProgressEvent::BytesProgress {
+                bytes_done,
+                bytes_total: Some(total),
+                ..
+            } = ev
+                && total > 0
+            {
+                let _ = tx.send(ChecksumUpdate::Progress(
+                    (bytes_done as f32 / total as f32).clamp(0.0, 1.0),
+                ));
+                ctx.request_repaint();
+            }
+        });
+
+        match compute_file_checksums(&path, &reporter, &cancel) {
+            Ok(cs) => {
+                let _ = tx.send(ChecksumUpdate::Done(cs));
+            }
+            Err(e) => {
+                let _ = tx.send(ChecksumUpdate::Failed(e.to_string()));
+            }
+        }
+        ctx.request_repaint();
     });
 }
 

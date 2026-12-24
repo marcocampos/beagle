@@ -2932,3 +2932,78 @@ fn build_synthetic_iso9660_multi_dir(volume_label: &str, files: &[(&str, &[u8])]
     }
     iso
 }
+
+#[test]
+fn checksum_md5_sha1_sha256_sha512_official_vectors_and_file_verification() {
+    use beagle_core::{
+        ChecksumAlgorithm, compute_file_checksums, parse_checksum_file,
+        verify_against_checksum_file, verify_file_checksum,
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Official RFC 1321 / FIPS 180-4 empty-input vectors
+    let empty_file = dir.path().join("empty.bin");
+    fs::write(&empty_file, b"").unwrap();
+    let cs_empty = compute_file_checksums(&empty_file, &NoopProgress, &CancelToken::new()).unwrap();
+    assert_eq!(cs_empty.md5, "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(cs_empty.sha1, "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_eq!(
+        cs_empty.sha256,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        cs_empty.sha512,
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    );
+
+    // 2. Official "The quick brown fox jumps over the lazy dog" vectors
+    let fox_file = dir.path().join("ubuntu-test.iso");
+    fs::write(&fox_file, b"The quick brown fox jumps over the lazy dog").unwrap();
+    let cs_fox = compute_file_checksums(&fox_file, &NoopProgress, &CancelToken::new()).unwrap();
+    assert_eq!(cs_fox.md5, "9e107d9d372bb6826bd81d3542a419d6");
+    assert_eq!(cs_fox.sha1, "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12");
+    assert_eq!(
+        cs_fox.sha256,
+        "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+    );
+    assert_eq!(
+        cs_fox.sha512,
+        "07e547d9586f6a73f73fbac0435ed76951218fb7d0c8d788a309d785436bbb642e93a252a954f23912547d1e8a3b5ed6e1bfd7097821233fa0538f3db854fee6"
+    );
+
+    // 3. Pasted-hash normalization (with `sha256:` prefix & trailing filename)
+    assert_eq!(
+        cs_fox.compare_pasted("SHA256: D7A8FBB307D7809469CA9ABCB0082E4F8D5651E46D3CDB762D02D0BF37C9E592  ubuntu-test.iso"),
+        Some((ChecksumAlgorithm::Sha256, true))
+    );
+    assert_eq!(
+        cs_fox.compare_pasted("md5:9e107d9d372bb6826bd81d3542a419d6"),
+        Some((ChecksumAlgorithm::Md5, true))
+    );
+    assert_eq!(
+        cs_fox.compare_pasted("00000000000000000000000000000000"),
+        Some((ChecksumAlgorithm::Md5, false))
+    );
+
+    // 4. Direct verify_file_checksum
+    let ver = verify_file_checksum(&fox_file, &cs_fox.sha1, &NoopProgress, &CancelToken::new()).unwrap();
+    assert!(ver.matched);
+    assert_eq!(ver.algorithm, ChecksumAlgorithm::Sha1);
+
+    // 5. GNU & BSD checksum file parsing + verify_against_checksum_file
+    let sums_path = dir.path().join("SHA256SUMS");
+    let sums_text = format!(
+        "# Official sums\n\
+         {}  *ubuntu-test.iso\n\
+         SHA256 (ubuntu-test.iso) = {}\n",
+        cs_fox.md5, cs_fox.sha256
+    );
+    assert_eq!(parse_checksum_file(&sums_text).len(), 2);
+    fs::write(&sums_path, &sums_text).unwrap();
+
+    let fver = verify_against_checksum_file(&fox_file, &sums_path, &NoopProgress, &CancelToken::new())
+        .unwrap();
+    assert!(fver.matched);
+    assert_eq!(fver.algorithm, ChecksumAlgorithm::Sha256); // Prefers stronger SHA-256 over MD5
+}

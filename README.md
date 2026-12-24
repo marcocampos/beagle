@@ -33,7 +33,8 @@ Beagle gives macOS and Linux users the power of **Rufus** and **Ventoy** in one 
 | **🪟 Windows 11 / 10 / 7 / Vista / XP** | Pure-UEFI (x64 & ARM64) and Legacy BIOS/CSM boot (auto-selects MBR+BOOTMGR for Vista RTM and 32-bit Windows ISOs, and synthesizes missing Vista/7 UEFI BCD/EFI files). Automatic `install.wim` → `.swm` splitting for FAT32, **or** `--fs exfat` dual-partition mode (no splitting, supports `>4 GiB` `.wim`/`.esd` via Beagle's 9 KiB pure-Rust UEFI exFAT driver). Includes Rufus-style `autounattend.xml` bypasses, WIM/ESD **edition picker**, **`$WinPEDriver$` driver slipstreaming**, and Windows XP USB boot hardening. |
 | **🐧 Linux & Persistence** | Direct raw/DD flashing with transparent `.gz`, `.xz`, `.zst` decompression. Appends a formatted `ext4` persistence partition (`--persist-mib`, Ubuntu `writable` / Debian `persistence` + `/persistence.conf`). Pure-x86 `BGLINUX.SYS` bootloader for non-hybrid Legacy BIOS Linux ISOs. |
 | **🗂️ Multi-Boot UEFI USB** | Ventoy-style multi-ISO USB (`beagle multiboot`) using exFAT + Beagle's pure-Rust dual-arch (`x86_64` & `aarch64`) UEFI boot menu. Supports virtual El Torito / Hybrid ESP ISO booting and **in-place ISO appending** without erasing existing ISOs. |
-| **⬇️ Official ISO Downloader** | Built-in catalog (`beagle download` + GUI **Download** tab) that dynamically resolves official release links and upstream SHA-256 checksums for **Ubuntu, Debian, Fedora, Alpine, Arch, FreeDOS, and Windows 10/11** with HTTP Range resume and automatic verification. |
+| **⬇️ Official ISO Downloader** | Built-in catalog (`beagle download` + GUI **Download** tab) that dynamically resolves official release links and upstream SHA-256 checksums for **Ubuntu, Debian, Fedora, Alpine, Arch, FreeDOS, and Windows 10/11** with HTTP Range resume, automatic verification, and **one-step Download → Flash** (`beagle flash download:ubuntu /dev/disk4`). |
+| **#️⃣ Checksum Calculator** | Single-pass **MD5, SHA-1, SHA-256, and SHA-512** calculator and verifier (`beagle hash <file> [--expected <hex> | --checksum-file SHA256SUMS]`), plus a Rufus-style **`#`** checksum & live-verify modal directly inside `beagle-gui`. |
 | **💾 FreeDOS & Diagnostics** | Create Legacy BIOS FreeDOS bootable USBs (`beagle freedos`) for motherboard BIOS updates (built-in 16-bit DOS shell or upstream FreeDOS). Test USB drives for **counterfeit/fake capacity** (`beagle check --mode quick`) or **bad NAND blocks** (`--mode full --passes 1..4`). |
 | **🛡️ Built-In Safety** | Always blocks OS root/system disks, read-only media, and virtual/loop devices by default, and verifies every written file or raw image with read-back **SHA-256** verification. |
 
@@ -147,6 +148,14 @@ beagle download alpine --variant standard
 beagle download arch
 beagle download freedos
 beagle download windows11 --lang en-US
+
+# Download and flash in a single command (official catalog or direct HTTPS URL)
+sudo beagle flash download:ubuntu /dev/disk4 --dl-variant desktop --dl-version 24.04
+sudo beagle flash https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-standard-3.25.1-x86_64.iso /dev/disk4
+
+# Compute MD5, SHA-1, SHA-256, and SHA-512 checksums or verify against SHA256SUMS
+beagle hash ~/Downloads/ubuntu-24.04.5.1-desktop-amd64.iso
+beagle hash ~/Downloads/ubuntu-24.04.5.1-desktop-amd64.iso --checksum-file SHA256SUMS
 ```
 
 ### 3. Flash Windows (UEFI x64/ARM64 & Legacy BIOS)

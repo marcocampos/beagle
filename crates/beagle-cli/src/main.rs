@@ -4,8 +4,9 @@ use beagle_core::{
     DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskChecker, DistroId, DownloadOptions,
     DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashStage, FnProgress, FreeDosOptions,
     IsoArch, IsoDownloader, IsoFilesystem, MockDevice, MultiBootInitOptions, PartitionScheme,
-    ProgressEvent, TargetSystem, WindowsUnattendOptions, add_multiboot_iso, create_freedos_usb,
-    default_backend, default_downloads_dir, init_multiboot_usb, inspect_image, list_multiboot_usb,
+    ProgressEvent, TargetSystem, WindowsUnattendOptions, add_multiboot_iso, compute_file_checksums,
+    create_freedos_usb, default_backend, default_downloads_dir, init_multiboot_usb, inspect_image,
+    list_multiboot_usb, verify_against_checksum_file, verify_file_checksum,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -46,10 +47,10 @@ enum Commands {
         #[arg(long)]
         files: bool,
     },
-    /// Flash an image to a target USB device
+    /// Flash an image (local file, `https://...` URL, or `download:<distro>`) to a target USB device
     Flash {
-        /// Source image file path
-        image: PathBuf,
+        /// Source image path, `https://...` URL, or `download:<distro>` (e.g. `download:ubuntu`)
+        image: String,
         /// Target whole block device (e.g., /dev/disk4 on macOS, /dev/sdb on Linux)
         target: String,
         /// Flashing mode: auto, raw (DD), or iso (partition + FAT32 + extract/WIM-split)
@@ -118,6 +119,24 @@ enum Commands {
         /// Live Linux: custom ext4 persistence volume label (defaults to 'writable' for Ubuntu or 'persistence' for Debian/Kali)
         #[arg(long)]
         persist_label: Option<String>,
+        /// Download-to-flash: distro variant when flashing `download:<distro>` (e.g. desktop, live-xfce, workstation)
+        #[arg(long)]
+        dl_variant: Option<String>,
+        /// Download-to-flash: distro version when flashing `download:<distro>` (e.g. 24.04, latest)
+        #[arg(long)]
+        dl_version: Option<String>,
+        /// Download-to-flash: CPU architecture when flashing `download:<distro>` (x86_64 or aarch64)
+        #[arg(long, default_value = "x86_64")]
+        dl_arch: String,
+        /// Download-to-flash: language for `download:windows11` / `download:windows10`
+        #[arg(long)]
+        dl_lang: Option<String>,
+        /// Download-to-flash: directory where downloaded ISOs are cached (defaults to ~/Downloads)
+        #[arg(long)]
+        dl_dir: Option<PathBuf>,
+        /// Download-to-flash: expected SHA-256 hex digest when flashing an `https://...` URL
+        #[arg(long)]
+        sha256: Option<String>,
     },
     /// Create a Legacy BIOS FreeDOS-compatible bootable USB drive (for BIOS/firmware flashing tools)
     Freedos {
@@ -228,6 +247,18 @@ enum Commands {
     Multiboot {
         #[command(subcommand)]
         action: MultibootAction,
+    },
+    /// Compute MD5, SHA-1, SHA-256, and SHA-512 checksums for a file (and optionally verify against a hash or SHA256SUMS)
+    #[command(visible_aliases = ["checksum", "verify"])]
+    Hash {
+        /// Path to the image or file to hash
+        file: PathBuf,
+        /// Expected MD5 / SHA-1 / SHA-256 / SHA-512 hex digest to verify against
+        #[arg(long, short = 'e')]
+        expected: Option<String>,
+        /// Path to a GNU or BSD checksum file (e.g. SHA256SUMS) to verify against
+        #[arg(long, short = 'c')]
+        checksum_file: Option<PathBuf>,
     },
 }
 
@@ -527,6 +558,12 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             win_driver_dirs,
             persist_mib,
             persist_label,
+            dl_variant,
+            dl_version,
+            dl_arch,
+            dl_lang,
+            dl_dir,
+            sha256,
         } => {
             let (backend, resolved_target): (Box<dyn DeviceBackend>, String) =
                 if let Some(size_mib) = virtual_size {
@@ -544,7 +581,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
 
             if !yes && !cli.json && virtual_size.is_none() {
                 println!("WARNING: ALL DATA ON THE TARGET DEVICE WILL BE PERMANENTLY ERASED!");
-                println!("  Source image:  {}", image.display());
+                println!("  Source image:  {image}");
                 println!(
                     "  Target device: {} ({}, {}, {})",
                     device.device_path.display(),
@@ -642,6 +679,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                             pb
                         });
                         let prefix = match stage {
+                            FlashStage::Downloading => "Download",
                             FlashStage::Writing => "Writing",
                             FlashStage::Verifying => "Verifying",
                             FlashStage::Extracting => "Extracting",
@@ -674,8 +712,51 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 }
             });
 
+            // One-step Download -> Flash when `image` is `download:<distro>` or `http(s)://...`
+            let local_image_path: PathBuf = if let Some(distro_str) = image.strip_prefix("download:") {
+                let parsed_distro: DistroId = distro_str
+                    .parse()
+                    .map_err(|e: String| BeagleError::DownloadError(e))?;
+                let parsed_arch: IsoArch = dl_arch
+                    .parse()
+                    .map_err(|e: String| BeagleError::DownloadError(e))?;
+                let downloader = IsoDownloader::new();
+                let mut rel = downloader.resolve(&DownloadQuery {
+                    distro: parsed_distro,
+                    variant: dl_variant,
+                    version: dl_version,
+                    arch: parsed_arch,
+                    language: dl_lang,
+                })?;
+                if let Some(override_sha) = sha256 {
+                    rel.sha256 = Some(override_sha);
+                }
+                let dl_opts = DownloadOptions {
+                    output_dir: dl_dir.unwrap_or_else(default_downloads_dir),
+                    output_path: None,
+                    resume: true,
+                    verify_sha256: !no_verify,
+                    overwrite: false,
+                };
+                let dl_rep = downloader.download(&rel, &dl_opts, &reporter, &cancel)?;
+                dl_rep.output_path
+            } else if image.starts_with("https://") || image.starts_with("http://") {
+                let downloader = IsoDownloader::new();
+                let dl_opts = DownloadOptions {
+                    output_dir: dl_dir.unwrap_or_else(default_downloads_dir),
+                    output_path: None,
+                    resume: true,
+                    verify_sha256: !no_verify,
+                    overwrite: false,
+                };
+                let dl_rep = downloader.download_url(&image, sha256, &dl_opts, &reporter, &cancel)?;
+                dl_rep.output_path
+            } else {
+                PathBuf::from(&image)
+            };
+
             let engine = FlashEngine::new(backend.as_ref());
-            let report = engine.flash(&image, &resolved_target, &options, &reporter, &cancel)?;
+            let report = engine.flash(&local_image_path, &resolved_target, &options, &reporter, &cancel)?;
 
             if let Some(pb) = bar_slot.lock().unwrap().take() {
                 pb.finish_and_clear();
@@ -1533,6 +1614,109 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 Ok(())
             }
         },
+
+        Commands::Hash {
+            file,
+            expected,
+            checksum_file,
+        } => {
+            let cancel = CancelToken::new();
+            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
+            let reporter = FnProgress(|event: ProgressEvent| {
+                if cli.json {
+                    return;
+                }
+                let mut guard = bar_slot.lock().unwrap();
+                match event {
+                    ProgressEvent::BytesProgress {
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    } => {
+                        let pb = guard.get_or_insert_with(|| {
+                            let pb = ProgressBar::new(bytes_total.unwrap_or(0));
+                            pb.set_style(
+                                ProgressStyle::with_template(
+                                    "   Hashing [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
+                                )
+                                .unwrap()
+                                .progress_chars("=> "),
+                            );
+                            pb
+                        });
+                        if let Some(total) = bytes_total {
+                            pb.set_length(total);
+                        }
+                        pb.set_position(bytes_done);
+                    }
+                    ProgressEvent::StageChanged { .. }
+                    | ProgressEvent::FileProgress { .. }
+                    | ProgressEvent::Warning { .. } => {}
+                }
+            });
+
+            if let Some(sums_path) = checksum_file {
+                let ver = verify_against_checksum_file(&file, &sums_path, &reporter, &cancel)?;
+                if let Some(pb) = bar_slot.lock().unwrap().take() {
+                    pb.finish_and_clear();
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&ver).unwrap());
+                } else {
+                    println!("File:      {} ({})", ver.checksums.path.display(), format_bytes(ver.checksums.file_size));
+                    println!("Algorithm: {} (from {})", ver.algorithm, sums_path.display());
+                    println!("Expected:  {}", ver.expected);
+                    println!("Actual:    {}", ver.actual);
+                    println!("Result:    {}", if ver.matched { "PASS (MATCH)" } else { "FAIL (MISMATCH)" });
+                }
+                if !ver.matched {
+                    return Err(BeagleError::VerificationFailed {
+                        expected: ver.expected,
+                        actual: ver.actual,
+                    });
+                }
+                return Ok(());
+            }
+
+            if let Some(exp) = expected {
+                let ver = verify_file_checksum(&file, &exp, &reporter, &cancel)?;
+                if let Some(pb) = bar_slot.lock().unwrap().take() {
+                    pb.finish_and_clear();
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&ver).unwrap());
+                } else {
+                    println!("File:      {} ({})", ver.checksums.path.display(), format_bytes(ver.checksums.file_size));
+                    println!("Algorithm: {}", ver.algorithm);
+                    println!("Expected:  {}", ver.expected);
+                    println!("Actual:    {}", ver.actual);
+                    println!("Result:    {}", if ver.matched { "PASS (MATCH)" } else { "FAIL (MISMATCH)" });
+                }
+                if !ver.matched {
+                    return Err(BeagleError::VerificationFailed {
+                        expected: ver.expected,
+                        actual: ver.actual,
+                    });
+                }
+                return Ok(());
+            }
+
+            let c = compute_file_checksums(&file, &reporter, &cancel)?;
+            if let Some(pb) = bar_slot.lock().unwrap().take() {
+                pb.finish_and_clear();
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c).unwrap());
+            } else {
+                println!("File:    {} ({})", c.path.display(), format_bytes(c.file_size));
+                println!("MD5:     {}", c.md5);
+                println!("SHA-1:   {}", c.sha1);
+                println!("SHA-256: {}", c.sha256);
+                println!("SHA-512: {}", c.sha512);
+                println!("Elapsed: {:.2}s", c.elapsed_ms as f64 / 1000.0);
+            }
+            Ok(())
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod checksum;
 pub mod device;
 pub mod diagnostics;
 pub mod download;
@@ -11,6 +12,11 @@ pub mod partition;
 pub mod progress;
 pub mod windows;
 
+pub use checksum::{
+    ChecksumAlgorithm, ChecksumVerification, FileChecksums, compute_file_checksums,
+    normalize_checksum_input, parse_checksum_file, verify_against_checksum_file,
+    verify_file_checksum,
+};
 pub use device::{
     BlockDevice, BusType, DeviceBackend, DeviceEvent, DeviceFilter, DeviceSafetyPolicy,
     MockDevice, default_backend,

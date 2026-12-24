@@ -68,6 +68,9 @@ Resolve and download official OS ISOs (\fIubuntu\fR, \fIdebian\fR, \fIfedora\fR,
 .TP
 .B multiboot \fIinit|list|add\fR \fITARGET\fR [OPTIONS]
 Initialize a Ventoy-style Multi-Boot UEFI USB drive (exFAT + dual-arch UEFI ISO boot menu), list installed ISOs and free space, or append new \fI.iso\fR files in-place into \fI/isos/\fR.
+.TP
+.B hash \fIFILE\fR [\-\-expected \fIHEX\fR] [\-\-checksum\-file \fIPATH\fR]
+Compute MD5, SHA-1, SHA-256, and SHA-512 digests in a single pass, optionally verifying against a pasted hex digest or a GNU/BSD checksum file.
 .SH EXAMPLES
 .nf
 # List removable USB drives
