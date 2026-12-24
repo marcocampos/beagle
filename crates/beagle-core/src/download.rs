@@ -861,7 +861,12 @@ impl IsoDownloader {
 
         let candidates: Vec<(String, String)> = entries
             .into_iter()
-            .filter(|(name, _)| name.starts_with("debian-") && name.ends_with(&suffix))
+            .filter(|(name, _)| {
+                name.starts_with("debian-")
+                    && !name.starts_with("debian-mac-")
+                    && !name.starts_with("debian-edu-")
+                    && name.ends_with(&suffix)
+            })
             .collect();
         let (filename, sha256) = sort_entries_newest_first(candidates)
             .into_iter()
@@ -1074,7 +1079,7 @@ impl IsoDownloader {
                 "https://www.microsoft.com/en-us/software-download/windows11",
                 DistroId::Windows11,
                 "Windows 11",
-                "3113",
+                "3813",
             )
         };
 
@@ -1107,12 +1112,11 @@ impl IsoDownloader {
             .set("Referer", page_url)
             .call()
             .map_err(|e| windows_api_error(label, page_url, &format!("SKU query failed: {e}")))?;
-        let sku_json: serde_json::Value = serde_json::from_str(
-            &sku_resp
-                .into_string()
-                .map_err(|e| windows_api_error(label, page_url, &e.to_string()))?,
-        )
-        .map_err(|e| windows_api_error(label, page_url, &format!("invalid SKU JSON: {e}")))?;
+        let sku_body = sku_resp
+            .into_string()
+            .map_err(|e| windows_api_error(label, page_url, &e.to_string()))?;
+        let sku_json = parse_ms_api_json(&sku_body)
+            .map_err(|e| windows_api_error(label, page_url, &format!("invalid SKU JSON: {e}")))?;
 
         let (sku_id, matched_lang) = find_ms_sku(&sku_json, lang_query).ok_or_else(|| {
             windows_api_error(
@@ -1140,14 +1144,22 @@ impl IsoDownloader {
         let link_body = link_resp
             .into_string()
             .map_err(|e| windows_api_error(label, page_url, &e.to_string()))?;
-        let link_json: serde_json::Value = serde_json::from_str(&link_body)
+        let link_json = parse_ms_api_json(&link_body)
             .map_err(|e| windows_api_error(label, page_url, &format!("invalid link JSON: {e}")))?;
 
         let iso_url = find_ms_x64_download_url(&link_json).ok_or_else(|| {
-            let err_hint = link_json
-                .pointer("/Errors/0/Value")
+            let err_key = link_json
+                .pointer("/Errors/0/Key")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Microsoft declined automated link generation");
+                .unwrap_or_default();
+            let err_hint = if err_key.contains("SentinelReject") {
+                "Microsoft requires browser verification (SentinelReject) and blocks automated CLI downloads"
+            } else {
+                link_json
+                    .pointer("/Errors/0/Value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Microsoft declined automated link generation")
+            };
             windows_api_error(label, page_url, err_hint)
         })?;
 
@@ -1448,6 +1460,17 @@ fn extract_ms_product_edition_id(html: &str) -> Option<String> {
     None
 }
 
+/// Parses Microsoft's Software Download API responses, which may be double-encoded as a JSON
+/// string containing the JSON payload object.
+fn parse_ms_api_json(raw: &str) -> std::result::Result<serde_json::Value, serde_json::Error> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)?;
+    if let serde_json::Value::String(inner) = parsed {
+        serde_json::from_str(&inner)
+    } else {
+        Ok(parsed)
+    }
+}
+
 fn find_ms_sku(json: &serde_json::Value, lang_query: &str) -> Option<(String, String)> {
     let skus = json.get("Skus")?.as_array()?;
     let q = lang_query.trim().to_ascii_lowercase();
@@ -1612,3 +1635,17 @@ fn map_ureq_err(err: ureq::Error) -> BeagleError {
 // Keep `io` referenced cleanly even if unused directly
 #[allow(dead_code)]
 fn _assert_io_read<R: io::Read>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_double_encoded_microsoft_sku_json() {
+        let double_encoded = r#""{\"Skus\":[{\"Id\":\"27160\",\"Language\":\"English\",\"LocalizedLanguage\":\"English (United States)\"}]}""#;
+        let parsed = parse_ms_api_json(double_encoded).unwrap();
+        let (sku_id, lang) = find_ms_sku(&parsed, "English (United States)").unwrap();
+        assert_eq!(sku_id, "27160");
+        assert_eq!(lang, "English");
+    }
+}

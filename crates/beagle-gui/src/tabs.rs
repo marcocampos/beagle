@@ -763,24 +763,74 @@ impl BeagleApp {
         }
 
         ui.add_space(10.0);
-        let can_start = enabled && self.catalog.get(self.selected_catalog_idx).is_some();
+        let selected_entry = self.catalog.get(self.selected_catalog_idx).cloned();
+        let is_windows_browser_only = selected_entry
+            .as_ref()
+            .is_some_and(|e| matches!(e.distro, DistroId::Windows11 | DistroId::Windows10));
+
+        if is_windows_browser_only && let Some(entry) = selected_entry {
+            let ms_url = match entry.distro {
+                DistroId::Windows10 => {
+                    "https://www.microsoft.com/en-us/software-download/windows10ISO"
+                }
+                _ => "https://www.microsoft.com/en-us/software-download/windows11",
+            };
+            egui::Frame::group(ui.style())
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(245, 194, 17),
+                        RichText::new("Browser Download Required by Microsoft").strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Microsoft enforces browser verification (Sentinel) for official Windows ISO downloads. \
+                             Download the ISO in your browser, then select it below to flash with Beagle.",
+                        )
+                        .size(12.0),
+                    );
+                });
+            ui.add_space(8.0);
+            let open_btn = egui::Button::new(
+                RichText::new(format!(
+                    "OPEN MICROSOFT {} DOWNLOAD PAGE",
+                    entry.distro.display_name().to_ascii_uppercase()
+                ))
+                .strong()
+                .size(14.5),
+            )
+            .min_size(Vec2::new(ui.available_width(), 36.0));
+            if ui.add(open_btn).clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab(ms_url));
+            }
+            ui.add_space(6.0);
+            let pick_btn =
+                egui::Button::new(RichText::new("SELECT DOWNLOADED ISO -> FLASH TAB").size(13.0))
+                    .min_size(Vec2::new(ui.available_width(), 32.0));
+            if ui.add_enabled(enabled, pick_btn).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Windows ISO Images", &["iso"])
+                    .pick_file()
+            {
+                self.set_image_path(path, ctx);
+                self.tab = ActiveTab::Flash;
+            }
+            return;
+        }
+
+        let can_start = enabled && selected_entry.is_some();
         let btn = egui::Button::new(RichText::new("DOWNLOAD & VERIFY ISO").strong().size(15.0))
             .min_size(Vec2::new(ui.available_width(), 36.0));
         if ui.add_enabled(can_start, btn).clicked()
-            && let Some(entry) = self.catalog.get(self.selected_catalog_idx).cloned()
+            && let Some(entry) = selected_entry.clone()
         {
             let query = DownloadQuery {
                 distro: entry.distro,
                 variant: Some(entry.variant),
                 version: Some(entry.version),
                 arch: self.dl_arch,
-                language: if matches!(entry.distro, DistroId::Windows11 | DistroId::Windows10)
-                    && !self.dl_language.trim().is_empty()
-                {
-                    Some(self.dl_language.trim().to_string())
-                } else {
-                    None
-                },
+                language: None,
             };
             let options = DownloadOptions {
                 output_dir: self.dl_output_dir.clone(),
@@ -802,7 +852,7 @@ impl BeagleApp {
         }
 
         if let Some(dev) = self.selected_device().cloned()
-            && let Some(entry) = self.catalog.get(self.selected_catalog_idx).cloned()
+            && let Some(entry) = selected_entry
         {
             ui.add_space(6.0);
             let flash_now_lbl = format!(
@@ -818,13 +868,7 @@ impl BeagleApp {
                     variant: Some(entry.variant.clone()),
                     version: Some(entry.version.clone()),
                     arch: self.dl_arch,
-                    language: if matches!(entry.distro, DistroId::Windows11 | DistroId::Windows10)
-                        && !self.dl_language.trim().is_empty()
-                    {
-                        Some(self.dl_language.trim().to_string())
-                    } else {
-                        None
-                    },
+                    language: None,
                 };
                 let flash_opts = FlashOptions {
                     verify: self.verify,
