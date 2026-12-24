@@ -168,6 +168,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
     // For uncompressed ISO/UDF images, inspect internal file tree to detect Windows ISOs and >4GiB install.wim.
     let mut is_windows_iso = false;
     let mut is_windows_xp = false;
+    let mut has_windows_efi_files = false;
     let mut volume_label = iso_label;
     let mut install_wim_size: Option<u64> = None;
     let mut windows_editions: Vec<WimEditionInfo> = Vec::new();
@@ -210,6 +211,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
 
             if has_boot_wim && (install_image_path.is_some() || has_efi_boot) {
                 is_windows_iso = true;
+                has_windows_efi_files = has_efi_boot;
                 if let Some(ref wim_path) = install_image_path
                     && let Ok(mut reader) = archive.open_entry_reader(wim_path)
                     && let Ok(editions) = inspect_wim_editions(&mut reader)
@@ -240,7 +242,20 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
         ImageKind::Unknown
     };
 
+    // Windows Vista RTM (6.0.6000) and all 32-bit (x86) Windows Vista/7/10 ISOs lack x64 UEFI
+    // boot support; automatically recommend Legacy BIOS (MBR + BOOTMGR) for them.
+    let windows_legacy_bios_only = is_windows_iso
+        && !has_windows_efi_files
+        && !windows_editions.is_empty()
+        && (windows_editions
+            .iter()
+            .all(|e| e.architecture.as_deref() == Some("x86"))
+            || windows_editions
+                .iter()
+                .all(|e| e.build.as_deref().is_some_and(|b| b.starts_with("6.0.6000"))));
+
     let recommended_mode = match kind {
+        ImageKind::WindowsIso if windows_legacy_bios_only => RecommendedFlashMode::WindowsBios,
         ImageKind::WindowsIso => RecommendedFlashMode::WindowsUefi,
         ImageKind::WindowsXpIso => RecommendedFlashMode::WindowsBios,
         ImageKind::StandardIso => RecommendedFlashMode::IsoExtract,

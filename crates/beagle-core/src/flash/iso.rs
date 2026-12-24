@@ -4,7 +4,10 @@ use super::verify::{
 use super::{FlashMode, FlashOptions, FlashReport, TargetSystem};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::inspect::FAT32_MAX_FILE_SIZE;
-use crate::image::{ArchiveEntry, ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive};
+use crate::image::{
+    ArchiveEntry, ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive,
+    RecommendedFlashMode,
+};
 use crate::linux_boot::{discover_linux_boot_entry, stage_non_hybrid_linux_bios};
 use crate::partition::exfat::ExFatBuilder;
 use crate::partition::fat32::{
@@ -94,6 +97,11 @@ pub fn flash_iso(
         (None, TargetSystem::Bios) => PartitionScheme::Mbr,
         (None, TargetSystem::Auto) => match image.kind {
             ImageKind::WindowsXpIso => PartitionScheme::Mbr,
+            ImageKind::WindowsIso
+                if image.recommended_mode == RecommendedFlashMode::WindowsBios =>
+            {
+                PartitionScheme::Mbr
+            }
             _ if linux_boot_entry.is_some() && !has_uefi_bootx64 => PartitionScheme::Mbr,
             _ => PartitionScheme::Gpt,
         },
@@ -402,11 +410,46 @@ pub fn flash_iso(
                     efi_bytes.len()
                 ),
             });
-        } else {
+        } else if bios_boot_target == BiosBootTarget::None {
             let detail = last_err.unwrap_or_else(|| "no WIM found".into());
             progress.on_event(ProgressEvent::Warning {
                 message: format!(
                     "ISO omits efi/boot/bootx64.efi and bootmgfw.efi could not be extracted ({detail}); use --bios on Legacy BIOS/CSM systems."
+                ),
+            });
+        }
+    }
+
+    // Windows Vista SP1/SP2 x64 UEFI compatibility: synthesize `efi/microsoft/boot/bcd` from
+    // `boot/bcd` when missing so UEFI bootmgfw.efi can locate the BCD store.
+    if image.kind == ImageKind::WindowsIso
+        && !entries
+            .iter()
+            .any(|e| e.path.eq_ignore_ascii_case("efi/microsoft/boot/bcd"))
+        && let Some(bcd_entry) = entries
+            .iter()
+            .find(|e| e.path.eq_ignore_ascii_case("boot/bcd"))
+        && let Ok(mut bcd_reader) = archive.open_entry_reader(&bcd_entry.path)
+    {
+        let mut bcd_bytes = Vec::new();
+        if bcd_reader.read_to_end(&mut bcd_bytes).is_ok() && !bcd_bytes.is_empty() {
+            let mut out_file = create_fat_file(&fs, "efi/microsoft/boot/bcd")?;
+            out_file.write_all(&bcd_bytes)?;
+            out_file.flush()?;
+            bytes_written += bcd_bytes.len() as u64;
+            if options.verify {
+                expected_files.push(ExpectedFatFile {
+                    path: "efi/microsoft/boot/bcd".into(),
+                    size: bcd_bytes.len() as u64,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&Sha256::digest(
+                        &bcd_bytes,
+                    ))),
+                });
+            }
+            progress.on_event(ProgressEvent::Warning {
+                message: format!(
+                    "Copied boot/bcd -> efi/microsoft/boot/bcd ({} bytes) for Windows Vista/7 UEFI compatibility",
+                    bcd_bytes.len()
                 ),
             });
         }
@@ -736,6 +779,32 @@ fn flash_iso_exfat(
                     ),
                 });
                 break;
+            }
+        }
+    }
+
+    // Windows Vista SP1/SP2 x64 UEFI compatibility on exFAT: copy `boot/bcd` if `efi/microsoft/boot/bcd` is absent
+    if image.kind == ImageKind::WindowsIso
+        && !entries
+            .iter()
+            .any(|e| e.path.eq_ignore_ascii_case("efi/microsoft/boot/bcd"))
+        && let Some(bcd_entry) = entries
+            .iter()
+            .find(|e| e.path.eq_ignore_ascii_case("boot/bcd"))
+        && let Ok(mut bcd_reader) = archive.open_entry_reader(&bcd_entry.path)
+    {
+        let mut bcd_bytes = Vec::new();
+        if bcd_reader.read_to_end(&mut bcd_bytes).is_ok() && !bcd_bytes.is_empty() {
+            exfat.write_file_bytes("efi/microsoft/boot/bcd", &bcd_bytes)?;
+            bytes_written += bcd_bytes.len() as u64;
+            if options.verify {
+                expected_files.push(ExpectedFatFile {
+                    path: "efi/microsoft/boot/bcd".into(),
+                    size: bcd_bytes.len() as u64,
+                    check: ExpectedFileCheck::FullSha256(format_sha256_hex(&Sha256::digest(
+                        &bcd_bytes,
+                    ))),
+                });
             }
         }
     }

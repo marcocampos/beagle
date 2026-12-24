@@ -769,47 +769,61 @@ impl BeagleApp {
                 });
             });
 
-        // Conditional Windows 11 Unattended & Bypasses section
+        // Conditional Windows Options section (Vista / 7 / 10 / 11)
         let is_windows = matches!(
             self.image_info.as_ref().map(|i| i.kind),
             Some(ImageKind::WindowsIso)
         );
         if is_windows {
+            let editions = self
+                .image_info
+                .as_ref()
+                .map(|i| i.windows_editions.clone())
+                .unwrap_or_default();
+            let is_vista_or_win7 = !editions.is_empty()
+                && editions.iter().all(|e| {
+                    e.build
+                        .as_deref()
+                        .is_some_and(|b| b.starts_with("6.0.") || b.starts_with("6.1."))
+                });
             ui.add_space(6.0);
             egui::Frame::group(ui.style())
                 .corner_radius(6.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.add_enabled_ui(enabled, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Windows 11 Unattended & Bypasses").strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Recommended").clicked() {
-                                    self.win_bypass_hw = true;
-                                    self.win_bypass_msa = true;
-                                    self.win_disable_privacy = true;
-                                    self.win_disable_bitlocker = true;
-                                }
-                            });
-                        });
-                        ui.checkbox(&mut self.win_bypass_hw, "Bypass TPM 2.0, Secure Boot & 4 GiB RAM checks");
-                        ui.checkbox(&mut self.win_bypass_msa, "Bypass Microsoft Account (online) requirement");
-                        ui.checkbox(&mut self.win_disable_privacy, "Skip OOBE privacy & telemetry questions");
-                        ui.checkbox(&mut self.win_disable_bitlocker, "Disable automatic BitLocker encryption");
-                        ui.horizontal(|ui| {
-                            ui.label("Local Admin username:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.win_local_user)
-                                    .desired_width(170.0)
-                                    .hint_text("Optional (e.g. admin)"),
+                        if is_vista_or_win7 {
+                            ui.label(RichText::new("Windows Vista / 7 Options").strong());
+                            ui.weak(
+                                "Edition pre-selection & $WinPEDriver$ injection supported. \
+                                 Vista RTM and 32-bit ISOs auto-select Legacy BIOS (MBR).",
                             );
-                        });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Windows 10/11 Unattended & Bypasses").strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Recommended").clicked() {
+                                        self.win_bypass_hw = true;
+                                        self.win_bypass_msa = true;
+                                        self.win_disable_privacy = true;
+                                        self.win_disable_bitlocker = true;
+                                    }
+                                });
+                            });
+                            ui.checkbox(&mut self.win_bypass_hw, "Bypass TPM 2.0, Secure Boot & 4 GiB RAM checks");
+                            ui.checkbox(&mut self.win_bypass_msa, "Bypass Microsoft Account (online) requirement");
+                            ui.checkbox(&mut self.win_disable_privacy, "Skip OOBE privacy & telemetry questions");
+                            ui.checkbox(&mut self.win_disable_bitlocker, "Disable automatic BitLocker encryption");
+                            ui.horizontal(|ui| {
+                                ui.label("Local Admin username:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.win_local_user)
+                                        .desired_width(170.0)
+                                        .hint_text("Optional (e.g. admin)"),
+                                );
+                            });
+                        }
 
-                        let editions = self
-                            .image_info
-                            .as_ref()
-                            .map(|i| i.windows_editions.clone())
-                            .unwrap_or_default();
                         if !editions.is_empty() {
                             ui.add_space(4.0);
                             let selected_ed_label = match self.win_edition_index {

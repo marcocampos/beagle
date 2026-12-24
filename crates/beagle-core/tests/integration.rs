@@ -2684,3 +2684,251 @@ fn multiboot_usb_init_list_and_in_place_iso_append() {
         assert_eq!(got_aa64, UEFI_MULTIBOOT_BOOTAA64_EFI);
     }
 }
+
+#[test]
+fn windows_vista_rtm_auto_bios_and_sp1_uefi_bcd_fallback() {
+    use beagle_core::image::RecommendedFlashMode;
+    use beagle_core::{BiosBootTarget, TargetSystem};
+
+    // Helper: minimal WIM with custom UTF-16LE XML manifest
+    let make_wim_with_xml = |xml_str: &str| -> Vec<u8> {
+        let mut xml_bytes = vec![0xFFu8, 0xFE];
+        for u in xml_str.encode_utf16() {
+            xml_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let xml_off = 208u64;
+        let mut wim = vec![0u8; 208 + xml_bytes.len()];
+        wim[0..8].copy_from_slice(b"MSWIM\0\0\0");
+        wim[8..12].copy_from_slice(&208u32.to_le_bytes());
+        wim[12..16].copy_from_slice(&0x0001_0D00u32.to_le_bytes());
+        wim[40..42].copy_from_slice(&1u16.to_le_bytes()); // part_number
+        wim[42..44].copy_from_slice(&1u16.to_le_bytes()); // total_parts
+        wim[44..48].copy_from_slice(&1u32.to_le_bytes()); // image_count
+        // xml_data ResHdrShort at offset 72..96
+        wim[72..80].copy_from_slice(&(xml_bytes.len() as u64).to_le_bytes());
+        wim[80..88].copy_from_slice(&xml_off.to_le_bytes());
+        wim[88..96].copy_from_slice(&(xml_bytes.len() as u64).to_le_bytes());
+        wim[208..].copy_from_slice(&xml_bytes);
+        wim
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Vista RTM (6.0.6000) ISO without bootmgr.efi -> auto-recommends WindowsBios (MBR + WindowsBootmgr)
+    let vista_rtm_xml = r#"<WIM><IMAGE INDEX="1"><NAME>Windows Vista ULTIMATE</NAME><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6000</BUILD><SPBUILD>16386</SPBUILD></VERSION></WINDOWS></IMAGE></WIM>"#;
+    let vista_rtm_wim = make_wim_with_xml(vista_rtm_xml);
+    let boot_wim = build_synthetic_wim(1, 2048);
+    let bcd_payload = b"regf_VISTA_BCD_STORE_TEST".to_vec();
+    let vista_iso_path = dir.path().join("vista_rtm.iso");
+    fs::write(
+        &vista_iso_path,
+        build_synthetic_iso9660_multi_dir(
+            "VISTA_RTM",
+            &[
+                ("BOOTMGR", b"BOOTMGR_VISTA_BIN"),
+                ("BOOT/BCD", &bcd_payload),
+                ("SOURCES/BOOT.WIM", &boot_wim),
+                ("SOURCES/INSTALL.WIM", &vista_rtm_wim),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let info = inspect_image(&vista_iso_path).unwrap();
+    assert_eq!(info.kind, ImageKind::WindowsIso);
+    assert_eq!(info.recommended_mode, RecommendedFlashMode::WindowsBios);
+    assert_eq!(info.windows_editions.len(), 1);
+    assert_eq!(
+        info.windows_editions[0].build.as_deref(),
+        Some("6.0.6000.16386")
+    );
+
+    let usb_rtm = dir.path().join("usb_vista_rtm.bin");
+    let mock_rtm = MockDevice::create("usb_vr", &usb_rtm, 64 * 1024 * 1024).unwrap();
+    let backend_rtm = MockBackend::new(vec![mock_rtm]);
+    let rep_rtm = FlashEngine::new(&backend_rtm)
+        .flash(
+            &vista_iso_path,
+            "usb_vr",
+            &FlashOptions {
+                mode: FlashMode::Auto,
+                target_system: TargetSystem::Auto,
+                verify: true,
+                ..Default::default()
+            },
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(rep_rtm.verified);
+    assert_eq!(rep_rtm.partition_scheme, Some(PartitionScheme::Mbr));
+    assert_eq!(rep_rtm.bios_boot_target, BiosBootTarget::WindowsBootmgr);
+
+    // 2. Vista SP1 x64 (6.0.6001) ISO missing `efi/microsoft/boot/bcd` -> recommends WindowsUefi
+    //    and synthesizes `efi/microsoft/boot/bcd` from `boot/bcd` on FAT32!
+    let vista_sp1_xml = r#"<WIM><IMAGE INDEX="1"><NAME>Windows Vista SP1 ULTIMATE</NAME><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6001</BUILD><SPBUILD>18000</SPBUILD></VERSION></WINDOWS></IMAGE></WIM>"#;
+    let vista_sp1_wim = make_wim_with_xml(vista_sp1_xml);
+    let vista_sp1_path = dir.path().join("vista_sp1_x64.iso");
+    fs::write(
+        &vista_sp1_path,
+        build_synthetic_iso9660_multi_dir(
+            "VISTA_SP1",
+            &[
+                ("BOOTMGR", b"BOOTMGR_VISTA_SP1"),
+                ("BOOT/BCD", &bcd_payload),
+                ("SOURCES/BOOT.WIM", &boot_wim),
+                ("SOURCES/INSTALL.WIM", &vista_sp1_wim),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let sp1_info = inspect_image(&vista_sp1_path).unwrap();
+    assert_eq!(sp1_info.recommended_mode, RecommendedFlashMode::WindowsUefi);
+
+    let usb_sp1 = dir.path().join("usb_vista_sp1.bin");
+    let mock_sp1 = MockDevice::create("usb_vs1", &usb_sp1, 64 * 1024 * 1024).unwrap();
+    let backend_sp1 = MockBackend::new(vec![mock_sp1.clone()]);
+    let rep_sp1 = FlashEngine::new(&backend_sp1)
+        .flash(
+            &vista_sp1_path,
+            "usb_vs1",
+            &FlashOptions {
+                mode: FlashMode::Auto,
+                target_system: TargetSystem::Auto,
+                verify: true,
+                ..Default::default()
+            },
+            &NoopProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(rep_sp1.verified);
+    assert_eq!(rep_sp1.partition_scheme, Some(PartitionScheme::Gpt));
+
+    // Verify `efi/microsoft/boot/bcd` was copied from `boot/bcd`
+    let mut handle = backend_sp1.open_ro(&mock_sp1.info).unwrap();
+    let layout = PartitionLayout {
+        scheme: PartitionScheme::Gpt,
+        sector_size: 512,
+        start_lba: 2048,
+        sector_count: (64 * 1024 * 1024 / 512) - 2048 - 34,
+        byte_offset: 2048 * 512,
+        byte_length: ((64 * 1024 * 1024 / 512) - 2048 - 34) * 512,
+        mbr_disk_signature: None,
+    };
+    let fs_vol =
+        FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let mut got_bcd = Vec::new();
+    fs_vol
+        .root_dir()
+        .open_file("efi/microsoft/boot/bcd")
+        .unwrap()
+        .read_to_end(&mut got_bcd)
+        .unwrap();
+    assert_eq!(got_bcd, bcd_payload);
+}
+
+fn build_synthetic_iso9660_multi_dir(volume_label: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::collections::BTreeMap;
+    const SEC: usize = 2048;
+
+    fn dir_rec(name: &[u8], lba: u32, size: u32, is_dir: bool) -> Vec<u8> {
+        let mut len = 33 + name.len();
+        if !len.is_multiple_of(2) {
+            len += 1;
+        }
+        let mut r = vec![0u8; len];
+        r[0] = len as u8;
+        r[2..6].copy_from_slice(&lba.to_le_bytes());
+        r[6..10].copy_from_slice(&lba.to_be_bytes());
+        r[10..14].copy_from_slice(&size.to_le_bytes());
+        r[14..18].copy_from_slice(&size.to_be_bytes());
+        r[25] = if is_dir { 0x02 } else { 0x00 };
+        r[28..30].copy_from_slice(&1u16.to_le_bytes());
+        r[30..32].copy_from_slice(&1u16.to_be_bytes());
+        r[32] = name.len() as u8;
+        r[33..33 + name.len()].copy_from_slice(name);
+        r
+    }
+
+    // Group files by top-level directory (supports root files and 1-level subdirs like BOOT/BCD, SOURCES/BOOT.WIM)
+    let mut subdirs: BTreeMap<String, Vec<(String, &[u8])>> = BTreeMap::new();
+    let mut root_files: Vec<(String, &[u8])> = Vec::new();
+    for &(path, data) in files {
+        if let Some((d, f)) = path.split_once('/') {
+            subdirs
+                .entry(d.to_string())
+                .or_default()
+                .push((f.to_string(), data));
+        } else {
+            root_files.push((path.to_string(), data));
+        }
+    }
+
+    let root_lba = 18u32;
+    let mut next_lba = 19u32;
+    let mut dir_lbas: BTreeMap<String, u32> = BTreeMap::new();
+    for d in subdirs.keys() {
+        dir_lbas.insert(d.clone(), next_lba);
+        next_lba += 1;
+    }
+
+    let mut placed: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut root_dir = Vec::new();
+    root_dir.extend_from_slice(&dir_rec(&[0], root_lba, SEC as u32, true));
+    root_dir.extend_from_slice(&dir_rec(&[1], root_lba, SEC as u32, true));
+
+    for (fname, data) in &root_files {
+        let lba = next_lba;
+        let secs = data.len().div_ceil(SEC).max(1) as u32;
+        next_lba += secs;
+        placed.push((lba, data.to_vec()));
+        let iso_name = format!("{fname};1");
+        root_dir.extend_from_slice(&dir_rec(iso_name.as_bytes(), lba, data.len() as u32, false));
+    }
+
+    for (dname, dfiles) in &subdirs {
+        let dlba = dir_lbas[dname];
+        root_dir.extend_from_slice(&dir_rec(dname.as_bytes(), dlba, SEC as u32, true));
+        let mut sdir = Vec::new();
+        sdir.extend_from_slice(&dir_rec(&[0], dlba, SEC as u32, true));
+        sdir.extend_from_slice(&dir_rec(&[1], root_lba, SEC as u32, true));
+        for (fname, data) in dfiles {
+            let lba = next_lba;
+            let secs = data.len().div_ceil(SEC).max(1) as u32;
+            next_lba += secs;
+            placed.push((lba, data.to_vec()));
+            let iso_name = format!("{fname};1");
+            sdir.extend_from_slice(&dir_rec(iso_name.as_bytes(), lba, data.len() as u32, false));
+        }
+        placed.push((dlba, sdir));
+    }
+    placed.push((root_lba, root_dir));
+
+    let total_secs = next_lba + 4;
+    let mut iso = vec![0u8; total_secs as usize * SEC];
+
+    let pvd = &mut iso[16 * SEC..17 * SEC];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    let lbl = volume_label.as_bytes();
+    pvd[40..40 + lbl.len().min(32)].copy_from_slice(&lbl[..lbl.len().min(32)]);
+    pvd[80..84].copy_from_slice(&total_secs.to_le_bytes());
+    pvd[84..88].copy_from_slice(&total_secs.to_be_bytes());
+    pvd[128..130].copy_from_slice(&(SEC as u16).to_le_bytes());
+    pvd[130..132].copy_from_slice(&(SEC as u16).to_be_bytes());
+    let root_ent = dir_rec(&[0], root_lba, SEC as u32, true);
+    pvd[156..156 + root_ent.len()].copy_from_slice(&root_ent);
+
+    iso[17 * SEC] = 255;
+    iso[17 * SEC + 1..17 * SEC + 6].copy_from_slice(b"CD001");
+    iso[17 * SEC + 6] = 1;
+
+    for (lba, data) in placed {
+        let off = lba as usize * SEC;
+        iso[off..off + data.len()].copy_from_slice(&data);
+    }
+    iso
+}
