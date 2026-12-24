@@ -20,7 +20,7 @@ env:
 jobs:
   build-macos:
     name: Package macOS (arm64 + x86_64 + Universal DMG)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -53,17 +53,23 @@ jobs:
       - name: Package macOS tarballs and Universal DMG
         run: |
           chmod +x packaging/scripts/*.sh
+          HOST_TRIPLE="x86_64-apple-darwin"
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            HOST_TRIPLE="aarch64-apple-darwin"
+          fi
+          HOST_CLI="target/${HOST_TRIPLE}/release/beagle"
           packaging/scripts/package-macos.sh \
             --version "${{ steps.ver.outputs.version }}" \
             --arch arm64 \
             --bin-dir target/aarch64-apple-darwin/release \
+            --completions-bin "${HOST_CLI}" \
             --skip-dmg \
             --out-dir dist
           packaging/scripts/package-macos.sh \
             --version "${{ steps.ver.outputs.version }}" \
             --arch x86_64 \
             --bin-dir target/x86_64-apple-darwin/release \
-            --completions-bin target/aarch64-apple-darwin/release/beagle \
+            --completions-bin "${HOST_CLI}" \
             --skip-dmg \
             --out-dir dist
           packaging/scripts/package-macos.sh \
@@ -71,6 +77,7 @@ jobs:
             --arch universal \
             --arm64-bin-dir target/aarch64-apple-darwin/release \
             --x86_64-bin-dir target/x86_64-apple-darwin/release \
+            --completions-bin "${HOST_CLI}" \
             --out-dir dist
 
       - name: Upload macOS release artifacts
