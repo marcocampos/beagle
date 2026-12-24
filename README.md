@@ -1,118 +1,286 @@
+<div align="center">
+
+<img src="packaging/assets/beagle.svg" alt="Beagle Logo" width="112" height="112" />
+
 # Beagle
 
-A cross-platform, Rufus-inspired bootable USB creator for **macOS** and **Linux**, written in **Rust** with a GUI-agnostic library architecture.
+**A fast, safe, Rufus-inspired bootable USB creator for macOS & Linux — written from scratch in pure Rust.**
 
-## Workspace Layout
+[![CI](https://github.com/marcocampos/beagle/actions/workflows/ci.yml/badge.svg)](https://github.com/marcocampos/beagle/actions/workflows/ci.yml)
+[![Release](https://github.com/marcocampos/beagle/actions/workflows/release.yml/badge.svg)](https://github.com/marcocampos/beagle/releases)
+![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20(x64%20%26%20ARM64)-blue)
+![Rust](https://img.shields.io/badge/written%20in-Rust-orange)
+![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)
 
-- **`crates/beagle-core`** — Pure Rust library with zero terminal/UI coupling:
-  - **Device discovery, hotplug & safety guardrails** (`macOS` natively via `IOKit` + `DiskArbitration` + `getfsstat` in ~9 ms with real-time hotplug callbacks + `/dev/rdiskN` + `F_NOCACHE`, with `diskutil` fallback; `Linux` via `/sys/block` + `/proc/mounts` + `umount2`/`BLKRRPART`/`BLKFLSBUF`; plus `MockBackend` for safe testing).
-  - **USB bad-block & fake-capacity diagnostics** — Fast power-of-2 boundary & wrap-around fake-drive detector (`beagle check --mode quick`) plus multi-pass 100% surface bad-block scanner (`beagle check --mode full --passes 1..4`) with read/write throughput metrics.
-  - **Linux & utility USB modes** — Pure-Rust `ext4` persistence partition appender (`--persist-mib` / `--persist-label` supporting Ubuntu `writable` and Debian `persistence` + `/persistence.conf` on MBR and GPT hybrid ISOs), pure-x86 Legacy BIOS Linux `bzImage` bootloader (`BGLINUX.SYS`, 1.4 KiB) for non-hybrid ISOLINUX/SYSLINUX ISOs, and Legacy BIOS FreeDOS-compatible bootable USB mode (`beagle freedos`, with built-in DOS shell or upstream FreeDOS `KERNEL.SYS`).
-  - **Image inspection & transparent decompression** — Detects raw MBR/GPT `.img`, hybrid Linux ISOs, Windows 7/10/11 UDF ISOs (including `>4 GiB install.wim`), Windows XP/2003 Legacy BIOS ISOs, and streams `.gz`, `.xz`, and `.zst` compressed images on the fly.
-  - **Raw / DD flashing & read-back verification** — Sector-aligned 4 MiB streaming I/O with live SHA-256 verification, throughput events, and cooperative cancellation.
-  - **Built-in official ISO downloader** — Dynamically resolves official release links and upstream SHA-256 checksums for Ubuntu, Debian, Fedora, Alpine Linux, Arch Linux, FreeDOS, and Windows 10/11 (plus direct custom HTTPS URLs) with HTTP Range resume and automatic SHA-256 verification (`beagle download` + `beagle-gui` **Download ISO** tab).
-  - **Windows bootable USB mode (UEFI x64/ARM64 & Legacy BIOS, zero external tools)** — Pure-Rust GPT/MBR partitioning (including custom 16-bit x86 Stage-0 MBR + FAT32 Stage-1/Stage-2 VBR bootloaders for `BOOTMGR` and `NTLDR`), direct block-level FAT32 (`fatfs`) and pure-Rust **exFAT + 2 MiB dual-arch UEFI ESP** mode (with Beagle's pure-Rust `x86_64` & `aarch64` UEFI exFAT driver/chainloader in [`uefi-exfat/`](uefi-exfat/) for unmodified `>4 GiB` files and `.esd` images), pure-Rust ISO9660/Joliet + UDF 1.02 reader, pure-Rust WIM splitting (`install.wim` → `install.swm`, …), WIM/ESD XML edition inspector (`--win-edition-index`), `$WinPEDriver$` driver slipstreaming (`--win-driver`), XPRESS/LZX/LZMS/solid-ESD extraction, Windows XP `$WIN_NT$.~BT` + `migrate.inf` + USB boot-start hardening, Windows 11 `autounattend.xml` bypass generation, and post-extraction read-back SHA-256 verification.
-  - **Multi-Boot UEFI USB mode (Ventoy-style)** — Pure-Rust dual-arch (`x86_64` + `aarch64`) UEFI Multi-Boot Menu & Virtual ISO / El Torito EFI chainloader on exFAT (`beagle multiboot init|list|add` + **Multi-Boot** GUI tab) supporting in-place ISO appending without erasing existing ISOs.
-- **`crates/beagle-cli`** — Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, and `--json` / NDJSON output.
-- **`crates/beagle-gui`** — Native pure-Rust Rufus-style desktop GUI (`beagle-gui`, built on `eframe`/`egui` + `rfd`) with live USB hotplug detection, drag-and-drop image inspection, Flash/Check/FreeDOS tabs, and OS-native privilege elevation (`osascript` on macOS, `pkexec` on Linux).
-- **`crates/beagle-ffi`** — C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding in third-party GUIs (Swift, Qt/C++, Electron, Flutter, or Tauri).
-- **`uefi-exfat`** — Standalone `#![no_std]` pure-Rust `x86_64-unknown-uefi` read-only exFAT `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` driver & chainloader embedded into `beagle-core` (zero third-party blobs).
+[Features](#-features) • [Quick Start](#-quick-start) • [How It Works](#-how-it-works) • [CLI Guide](#-cli-guide) • [Architecture](#-architecture) • [Packaging](#-packaging--releases) • [Testing](#-testing--qemu-boot-suite)
 
-## Usage
+</div>
+
+---
+
+Beagle gives macOS and Linux users the power of **Rufus** and **Ventoy** in one native, zero-external-dependency tool. Flash Windows 11 (with TPM/MSA bypasses, edition selection, and driver injection), create persistent Live Linux drives, build a Multi-Boot UEFI USB carrying multiple ISOs, download verified official OS images, or test counterfeit USB sticks — from either a compact **native desktop GUI** or a scriptable **CLI**.
+
+> [!TIP]
+> **Zero external dependencies:** Beagle implements GPT/MBR partitioning, FAT32/exFAT/ext4 formatting, ISO9660/UDF parsing, WIM splitting/decompression (XPRESS/LZX/LZMS/ESD), x86 BIOS bootloaders, and `x86_64`/`aarch64` UEFI drivers completely in-tree — no `wimlib`, `syslinux`, `grub-install`, or `mkfs` required.
+
+---
+
+## ✨ Features
+
+| Category | What Beagle Can Do |
+| :--- | :--- |
+| **🖥️ Native GUI & CLI** | Compact Rufus-style desktop app (`beagle-gui`, pure Rust `egui`/`eframe` + native file dialogs) with real-time USB hotplug detection, drag-and-drop, Light/Dark themes, and automatic OS privilege elevation (`osascript` on macOS, `pkexec`/Polkit on Linux). Full `--json` / NDJSON CLI (`beagle`) + C FFI library (`beagle.h`). |
+| **🪟 Windows 11 / 10 / 7 / XP** | Pure-UEFI (x64 & ARM64) and Legacy BIOS/CSM boot. Automatic `install.wim` → `.swm` splitting for FAT32, **or** `--fs exfat` dual-partition mode (no splitting, supports `>4 GiB` `.wim`/`.esd` via Beagle's 9 KiB pure-Rust UEFI exFAT driver). Includes Rufus-style `autounattend.xml` bypasses, WIM/ESD **edition picker**, **`$WinPEDriver$` driver slipstreaming**, and Windows XP USB boot hardening. |
+| **🐧 Linux & Persistence** | Direct raw/DD flashing with transparent `.gz`, `.xz`, `.zst` decompression. Appends a formatted `ext4` persistence partition (`--persist-mib`, Ubuntu `writable` / Debian `persistence` + `/persistence.conf`). Pure-x86 `BGLINUX.SYS` bootloader for non-hybrid Legacy BIOS Linux ISOs. |
+| **🗂️ Multi-Boot UEFI USB** | Ventoy-style multi-ISO USB (`beagle multiboot`) using exFAT + Beagle's pure-Rust dual-arch (`x86_64` & `aarch64`) UEFI boot menu. Supports virtual El Torito / Hybrid ESP ISO booting and **in-place ISO appending** without erasing existing ISOs. |
+| **⬇️ Official ISO Downloader** | Built-in catalog (`beagle download` + GUI **Download** tab) that dynamically resolves official release links and upstream SHA-256 checksums for **Ubuntu, Debian, Fedora, Alpine, Arch, FreeDOS, and Windows 10/11** with HTTP Range resume and automatic verification. |
+| **💾 FreeDOS & Diagnostics** | Create Legacy BIOS FreeDOS bootable USBs (`beagle freedos`) for motherboard BIOS updates (built-in 16-bit DOS shell or upstream FreeDOS). Test USB drives for **counterfeit/fake capacity** (`beagle check --mode quick`) or **bad NAND blocks** (`--mode full --passes 1..4`). |
+| **🛡️ Built-In Safety** | Always blocks OS root/system disks, read-only media, and virtual/loop devices by default, and verifies every written file or raw image with read-back **SHA-256** verification. |
+
+---
+
+## 🚀 Quick Start
+
+### Download Pre-Built Releases
+
+Grab the latest installers from [**GitHub Releases**](https://github.com/marcocampos/beagle/releases):
+
+- **macOS (Apple Silicon & Intel Universal)**: Download `Beagle-<version>-macos-universal.dmg`, drag **Beagle.app** into `/Applications`, or install with Homebrew (using the rendered `beagle.rb` / `beagle-gui.rb` release assets).
+- **Linux (`x86_64` & `aarch64`)**: Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), `.AppImage` (portable), or `.tar.gz`.
+
+### Build from Source
 
 ```bash
-# Build CLI and native desktop GUI
+git clone https://github.com/marcocampos/beagle.git
+cd beagle
 cargo build --release --workspace
-
-# Launch the native desktop GUI (prompts for admin privileges automatically on Start)
-./target/release/beagle-gui
-
-# List removable USB/SD drives (--all includes internal/system disks)
-./target/release/beagle list
-./target/release/beagle list --all --json
-
-# Inspect an ISO or compressed disk image
-./target/release/beagle inspect ~/Downloads/Win11_24H2_English_x64.iso
-./target/release/beagle inspect ~/Downloads/ubuntu-24.04.iso --json
-
-# Flash a Linux hybrid ISO with an appended 4 GiB ext4 persistence partition (Ubuntu 'writable' / Debian 'persistence')
-sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --persist-mib 4096
-
-# Flash a non-hybrid Legacy BIOS Linux ISO (FAT32 + pure-x86 BGLINUX.SYS bzImage bootloader)
-sudo ./target/release/beagle flash --mode iso --bios older-linux.iso /dev/disk4
-
-# Create a Legacy BIOS FreeDOS-compatible bootable USB with motherboard BIOS flash tools
-sudo ./target/release/beagle freedos /dev/disk4 --copy ./BIOS_UPDATE/
-
-# Flash a Linux hybrid ISO or .img.xz (auto-selects raw mode + SHA-256 verify)
-sudo ./target/release/beagle flash ubuntu-24.04.iso /dev/disk4 --eject
-
-# Flash Windows 7/10/11 for pure UEFI (GPT + FAT32 + auto WIM split + SHA-256 verify)
-sudo ./target/release/beagle flash Win11_25H2.iso /dev/disk4
-
-# Flash Windows 11 onto exFAT + 2 MiB dual-arch UEFI ESP (x64 & ARM64) with edition pre-selection & driver injection
-sudo ./target/release/beagle flash --fs exfat --win-defaults --win-local-user marco --win-edition-index 6 --win-driver ./nvme_vmd_drivers Win11_25H2.iso /dev/disk4
-
-# Create and manage a Ventoy-style Multi-Boot UEFI USB drive (exFAT + pure-Rust UEFI ISO menu)
-sudo ./target/release/beagle multiboot init /dev/disk4 --iso ubuntu-24.04.iso --iso debian-live.iso
-sudo ./target/release/beagle multiboot add /dev/disk4 fedora-workstation.iso
-./target/release/beagle multiboot list /dev/disk4
-
-# Flash Windows 11 with Rufus-style autounattend.xml bypasses on FAT32
-sudo ./target/release/beagle flash --win-defaults --win-local-user marco Win11_25H2.iso /dev/disk4
-
-# Or enable individual Windows 11 bypasses (and skip verification with --no-verify if desired)
-sudo ./target/release/beagle flash --win-bypass-hw --win-bypass-msa Win11_25H2.iso /dev/disk4
-
-# Flash Windows 7/10/11 for Legacy BIOS + UEFI dual-boot (MBR + BOOTMGR VBR + UEFI)
-sudo ./target/release/beagle flash --bios Win7_Ultimate_x64.iso /dev/disk4
-
-# Flash Windows XP SP3 for Legacy BIOS (auto-selects MBR + NTLDR VBR + root staging)
-sudo ./target/release/beagle flash WinXP_SP3.iso /dev/disk4
-
-# Check a USB drive for counterfeit/fake capacity (quick) or bad flash blocks (full)
-sudo ./target/release/beagle check /dev/disk4 --mode quick
-sudo ./target/release/beagle check /dev/disk4 --mode full --passes 2
-
-# Watch for real-time USB plug/unplug events (native DiskArbitration on macOS)
-./target/release/beagle watch
-
-# List and download official OS ISOs with automatic upstream SHA-256 verification
-./target/release/beagle download --list
-./target/release/beagle download ubuntu --variant desktop --version 24.04
-./target/release/beagle download debian --variant live-xfce
-./target/release/beagle download fedora --variant workstation
-./target/release/beagle download alpine --variant standard
-./target/release/beagle download windows11 --lang en-US
-
-# Generate shell completions (bash, zsh, fish, elvish, powershell)
-./target/release/beagle completions zsh > ~/.zsh/completions/_beagle
-./target/release/beagle completions bash > ~/.local/share/bash-completion/completions/beagle
-./target/release/beagle completions fish > ~/.config/fish/completions/beagle.fish
 ```
 
-## Packaging & Releases
+### Launch the Desktop GUI
 
-Packaging scripts and distribution metadata live under [`packaging/`](packaging/):
+```bash
+# Prompts for administrator privileges automatically only when you click Start
+./target/release/beagle-gui
 
-- **macOS (`.app` + `.dmg` + `.tar.gz` + Homebrew)**:
-  ```bash
-  cargo build --release --workspace
-  packaging/scripts/package-macos.sh
-  ```
-  Produces `dist/Beagle-<version>-macos-<arch>.dmg` (containing `Beagle.app` with both `beagle-gui` and `beagle`, ad-hoc or Developer ID signed) and `dist/beagle-<version>-macos-<arch>.tar.gz`. Homebrew templates are provided in [`packaging/homebrew/beagle.rb`](packaging/homebrew/beagle.rb) (Formula) and [`packaging/homebrew/beagle-gui.rb`](packaging/homebrew/beagle-gui.rb) (Cask).
-- **Linux (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`)**:
-  ```bash
-  cargo build --release --workspace
-  packaging/scripts/package-deb.sh
-  packaging/scripts/package-rpm.sh
-  packaging/scripts/package-appimage.sh
-  packaging/scripts/package-linux-tarball.sh
-  ```
-  Packages include desktop integration (`beagle-gui.desktop`), SVG/PNG icons, AppStream metadata, a Polkit policy (`io.github.beagle.policy` for `pkexec`), `beagle.1` man page, and `bash`/`zsh`/`fish` shell completions.
-- **Automated Releases**: Pushing a Git tag matching `v*` (e.g. `v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build macOS Universal `.dmg` + tarballs, Linux `.deb` / `.rpm` / `.AppImage` / `.tar.gz`, and `SHA256SUMS.txt`.
+# Or open an ISO directly in the GUI
+./target/release/beagle-gui ~/Downloads/ubuntu-24.04.3-desktop-amd64.iso
+```
 
-## Running Tests
+---
+
+## ⚙️ How It Works
+
+### Smart Flashing Pipeline
+
+When you run `beagle flash <image> <device>` (or click **Start Flash** in the GUI), Beagle inspects the image headers and automatically picks the safest, most compatible boot layout:
+
+```mermaid
+flowchart LR
+    IMG["Source Image (.iso / .img / .gz / .xz / .zst)"] --> INSP["Inspect Headers & WIM Manifest"]
+    INSP -->|"Hybrid Linux ISO or Raw .img"| RAW["Raw Sector-Aligned Stream (4 MiB)"]
+    RAW -->|"--persist-mib"| PERSIST["Append ext4 Persistence Partition"]
+    RAW --> VER["Read-Back SHA-256 Verify"]
+    PERSIST --> VER
+
+    INSP -->|"Windows 7/10/11 (FAT32)"| FAT["GPT or MBR + FAT32 + Auto WIM Split"]
+    INSP -->|"Windows 10/11 (--fs exfat or >4 GiB .esd)"| EXF["Dual-Partition GPT: exFAT + 2 MiB UEFI ESP"]
+    INSP -->|"Windows XP / 2003"| XP["MBR + FAT32 + NTLDR VBR + USB Hardening"]
+    INSP -->|"Non-Hybrid Legacy Linux ISO"| LIN["MBR + FAT32 + BGLINUX.SYS Bootloader"]
+
+    FAT --> WINOPT["Optional autounattend.xml & $WinPEDriver$"]
+    EXF --> WINOPT
+    WINOPT --> VER
+    XP --> VER
+    LIN --> VER
+```
+
+### Dual-Partition UEFI `exFAT` & Multi-Boot Sequence
+
+Most UEFI firmwares can only read FAT12/FAT16/FAT32 natively, which has a 4 GiB single-file limit. Beagle solves this with a tiny **2 MiB FAT12 EFI System Partition** carrying our pure-Rust `#![no_std]` UEFI binaries (`BOOTX64.EFI` for PCs + `BOOTAA64.EFI` for ARM64):
+
+```mermaid
+sequenceDiagram
+    participant FW as UEFI Firmware (x64 / ARM64)
+    participant ESP as Partition 2: 2 MiB FAT12 ESP
+    participant DRV as Beagle Pure-Rust UEFI Driver / Menu
+    participant DATA as Partition 1: exFAT Data Volume
+
+    FW->>ESP: Boot \EFI\BOOT\BOOTX64.EFI (or BOOTAA64.EFI)
+    ESP->>DRV: Execute Beagle UEFI binary (9–18 KiB)
+    DRV->>DATA: Locate sibling exFAT partition via BlockIo + DevicePath
+    DRV->>DATA: Install EFI_SIMPLE_FILE_SYSTEM_PROTOCOL (read-only exFAT)
+    alt Single-OS exFAT Mode
+        DRV->>DATA: Chainload \EFI\BOOT\BOOTX64.EFI (e.g., Windows Setup)
+    else Multi-Boot Mode
+        DRV->>DATA: Scan \isos\*.iso & render interactive UEFI Menu
+        DRV->>DATA: Mount virtual ISO BlockIo + El Torito / Hybrid ESP via FatDxe
+        DRV->>FW: LoadImage & StartImage on selected OS bootloader
+    end
+```
+
+---
+
+## 💻 CLI Guide
+
+### 1. Discover Drives & Inspect Images
+
+```bash
+# List removable USB / SD drives (use --all to include internal disks, --json for scripts)
+beagle list
+beagle watch
+
+# Inspect any ISO/IMG — shows format, Windows editions inside install.wim/esd, and recommended mode
+beagle inspect ~/Downloads/Windows_11_25H2_English_x64.iso
+```
+
+### 2. Download Official OS ISOs (SHA-256 Verified)
+
+```bash
+# View the built-in official OS catalog
+beagle download --list
+
+# Resolve & download with automatic HTTP Range resume and upstream SHA-256 verification
+beagle download ubuntu --variant desktop --version 24.04
+beagle download debian --variant live-xfce
+beagle download fedora --variant workstation
+beagle download alpine --variant standard
+beagle download arch
+beagle download freedos
+beagle download windows11 --lang en-US
+```
+
+### 3. Flash Windows (UEFI x64/ARM64 & Legacy BIOS)
+
+```bash
+# Windows 11 on exFAT + dual-arch UEFI ESP (no WIM split), bypasses, edition #6 (Pro), & NVMe drivers
+sudo beagle flash --fs exfat \
+  --win-defaults --win-local-user marco \
+  --win-edition-index 6 \
+  --win-driver ./nvme_vmd_drivers \
+  Win11_25H2.iso /dev/disk4
+
+# Windows 7 / 10 / 11 on FAT32 (auto-splits >4 GiB install.wim into .swm parts)
+sudo beagle flash --win-defaults Win11_25H2.iso /dev/disk4
+
+# Legacy BIOS + UEFI dual-boot (MBR + pure-x86 BOOTMGR VBR)
+sudo beagle flash --bios Win7_Ultimate_x64.iso /dev/disk4
+
+# Windows XP SP3 Legacy BIOS (auto-stages $WIN_NT$.~BT, migrate.inf, and USB boot-start drivers)
+sudo beagle flash WinXP_SP3.iso /dev/disk4
+```
+
+### 4. Flash Linux & Persistent Live USBs
+
+```bash
+# Hybrid Linux ISO or compressed .img.xz / .img.zst (auto-selects raw mode + SHA-256 verify)
+sudo beagle flash ubuntu-24.04.3-desktop-amd64.iso /dev/disk4 --eject
+
+# Live Linux with a 4 GiB ext4 persistence partition (use 0 to claim all remaining free space)
+sudo beagle flash debian-live-13-amd64-xfce.iso /dev/sdb --persist-mib 4096
+
+# Non-hybrid Legacy BIOS Linux ISO (FAT32 + pure-x86 BGLINUX.SYS bzImage bootloader)
+sudo beagle flash --mode iso --bios older-linux.iso /dev/sdb
+```
+
+### 5. Multi-Boot UEFI USB (Ventoy-Style)
+
+```bash
+# Format once with exFAT + Beagle's dual-arch UEFI Multi-Boot Menu and copy initial ISOs
+sudo beagle multiboot init /dev/disk4 --iso ubuntu-24.04.iso --iso debian-live.iso
+
+# Append another ISO later in-place without erasing existing ISOs
+sudo beagle multiboot add /dev/disk4 fedora-workstation.iso
+
+# List installed ISOs and remaining free space
+beagle multiboot list /dev/disk4
+```
+
+### 6. FreeDOS & USB Fake-Capacity / Bad-Block Diagnostics
+
+```bash
+# Create a Legacy BIOS FreeDOS bootable USB with motherboard BIOS flash tools
+sudo beagle freedos /dev/disk4 --copy ./BIOS_UPDATE/
+
+# Quick fake-capacity / wrap-around probe (~1–5 s, destructive)
+sudo beagle check /dev/disk4 --mode quick
+
+# Full 100% surface bad-block scan (1–4 passes, destructive)
+sudo beagle check /dev/disk4 --mode full --passes 2
+```
+
+### 7. Shell Completions
+
+```bash
+beagle completions zsh  > ~/.zsh/completions/_beagle
+beagle completions bash > ~/.local/share/bash-completion/completions/beagle
+beagle completions fish > ~/.config/fish/completions/beagle.fish
+```
+
+---
+
+## 🏗️ Architecture
+
+Beagle separates all disk, filesystem, ISO, WIM, downloader, and bootloader logic into a pure GUI-agnostic core library (`beagle-core`) so the CLI, native GUI, and third-party C/Swift/Qt/Electron apps share the exact same verified engine:
+
+```mermaid
+flowchart TB
+    subgraph UI["User Interfaces & Bindings"]
+        GUI["beagle-gui (Native egui/eframe + rfd)"]
+        CLI["beagle-cli (CLI + Progress + NDJSON)"]
+        FFI["beagle-ffi (C ABI + beagle.h)"]
+    end
+
+    subgraph CORE["beagle-core (Pure Rust Engine)"]
+        FLASH["Flash & Verify Engine"]
+        ISO["ISO9660 / UDF / WIM / ESD"]
+        FS["FAT32 / exFAT / ext4 / GPT / MBR"]
+        MB["Multi-Boot & FreeDOS"]
+        DL["Official ISO Downloader (rustls)"]
+        DIAG["Fake-Capacity & Bad-Block Checker"]
+    end
+
+    subgraph PLAT["Platform Backends & Embedded Bootloaders"]
+        MAC["macOS: IOKit + DiskArbitration + /dev/rdiskN"]
+        LIN["Linux: sysfs + umount2 + BLKRRPART/BLKFLSBUF"]
+        MOCK["MockBackend (File-Backed Virtual USB)"]
+        UEFI["uefi-exfat & uefi-multiboot (x64 + ARM64)"]
+        BIOS["16-bit x86 MBR / VBR / BGLINUX / DOS Shell"]
+    end
+
+    GUI --> CORE
+    CLI --> CORE
+    FFI --> CORE
+    CORE --> PLAT
+```
+
+### Workspace Crates
+
+| Crate | Purpose |
+| :--- | :--- |
+| [`crates/beagle-core`](crates/beagle-core) | Pure-Rust library: device discovery, safety guardrails, raw/ISO/exFAT/Multi-Boot/FreeDOS writers, WIM/ESD parser & decompressor, `ext4` persistence, diagnostics, and HTTPS ISO downloader. |
+| [`crates/beagle-cli`](crates/beagle-cli) | Thin CLI binary (`beagle`) with progress bars, safety confirmation prompts, shell completions, and `--json` / NDJSON output. |
+| [`crates/beagle-gui`](crates/beagle-gui) | Native Rufus-style desktop app (`beagle-gui`) with live USB hotplug, drag-and-drop, persistent prefs, embedded icon, and OS-native elevation. |
+| [`crates/beagle-ffi`](crates/beagle-ffi) | C-ABI dynamic/static library + [`include/beagle.h`](crates/beagle-ffi/include/beagle.h) for embedding Beagle in Swift, Qt, Flutter, Tauri, or Electron apps. |
+| [`uefi-exfat`](uefi-exfat) | Standalone `#![no_std]` pure-Rust UEFI exFAT driver, chainloader, and Multi-Boot Menu compiled for both `x86_64-unknown-uefi` and `aarch64-unknown-uefi`. |
+
+---
+
+## 📦 Packaging & Releases
+
+All distribution scripts and metadata live under [`packaging/`](packaging/):
+
+| Platform | Command | Output Artifacts |
+| :--- | :--- | :--- |
+| **macOS** | `packaging/scripts/package-macos.sh` | Signed `Beagle.app` `.dmg` (single-arch or `--arch universal`), `.tar.gz`, Homebrew Formula & Cask ([`packaging/homebrew/`](packaging/homebrew/)). |
+| **Debian / Ubuntu** | `packaging/scripts/package-deb.sh` | `.deb` with `.desktop`, SVG/PNG icons, AppStream XML, Polkit policy (`pkexec`), man page, and shell completions. |
+| **Fedora / RHEL** | `packaging/scripts/package-rpm.sh` | `.rpm` built via [`beagle.spec`](packaging/linux/beagle.spec). |
+| **Portable Linux** | `packaging/scripts/package-appimage.sh` | `.AppImage` bundling both `beagle-gui` and `beagle` CLI (`--cli`). |
+
+Pushing a version tag (`v*`) automatically triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build macOS Universal + Linux `x86_64` & `aarch64` packages, `SHA256SUMS.txt`, and pre-rendered Homebrew Formula/Cask files.
+
+---
+
+## 🧪 Testing & QEMU Boot Suite
 
 All unit and integration tests run safely against file-backed `MockDevice` images without touching real disks:
 
@@ -120,17 +288,24 @@ All unit and integration tests run safely against file-backed `MockDevice` image
 cargo test --workspace
 ```
 
-### Automated QEMU Boot Testing (BIOS & UEFI)
+### Automated Headless QEMU Boot Tests (Legacy BIOS + UEFI + Multi-Boot)
 
-With `qemu` installed (`brew install qemu` on macOS or `apt install qemu-system-x86 ovmf` on Linux), you can run the headless CI regression suite (which live-boots both Legacy BIOS FreeDOS and UEFI `exFAT + UEFI:EXFAT` virtual USB images) or boot-test any custom ISO:
+With QEMU installed (`brew install qemu` on macOS or `apt install qemu-system-x86 ovmf` on Linux), run the headless boot regression suite (also executed automatically in CI on every push and PR):
 
 ```bash
-# Headless CI boot regression suite (Legacy BIOS FreeDOS + UEFI exFAT chainloader)
+# Boots 3 virtual USB drives live in QEMU:
+#   1. Legacy BIOS FreeDOS USB (verifies VGA C:\> prompt & live DIR output)
+#   2. UEFI exFAT + pure-Rust UEFI:EXFAT chainloader under OVMF
+#   3. UEFI Multi-Boot Menu listing multiple ISOs & mounting virtual El Torito ESP
 python3 scripts/ci_qemu_boot_test.py
 
-# Legacy BIOS test (SeaBIOS + virtual USB storage)
-python3 scripts/boot_test.py --iso Win7_x64.iso --firmware bios --bios-flag --size-mib 4096 --out-dir /tmp/beagle-win7
-
-# UEFI test (EDK2/OVMF x86_64 + virtual USB storage)
+# Boot-test any real Windows or Linux ISO into a virtual USB disk with VGA screenshots
 python3 scripts/boot_test.py --iso Win11_25H2.iso --firmware uefi --size-mib 8192 --out-dir /tmp/beagle-win11
+python3 scripts/boot_test.py --iso Win7_x64.iso --firmware bios --bios-flag --size-mib 4096 --out-dir /tmp/beagle-win7
 ```
+
+---
+
+## 📄 License
+
+Dual-licensed under either [**MIT**](https://opensource.org/licenses/MIT) or [**Apache-2.0**](https://www.apache.org/licenses/LICENSE-2.0), at your option.
