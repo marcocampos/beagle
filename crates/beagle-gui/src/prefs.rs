@@ -18,6 +18,8 @@ pub struct GuiPrefs {
     pub dl_resume: bool,
     pub dl_verify: bool,
     pub dl_auto_switch_flash: bool,
+    pub check_updates_on_startup: bool,
+    pub dismissed_update_version: Option<String>,
 }
 
 impl Default for GuiPrefs {
@@ -33,6 +35,8 @@ impl Default for GuiPrefs {
             dl_resume: true,
             dl_verify: true,
             dl_auto_switch_flash: true,
+            check_updates_on_startup: true,
+            dismissed_update_version: None,
         }
     }
 }

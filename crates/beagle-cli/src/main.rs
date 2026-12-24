@@ -7,8 +7,8 @@ use beagle_core::{
     DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskChecker, DistroId, DownloadOptions,
     DownloadQuery, FlashEngine, FlashOptions, FreeDosOptions, IsoArch, IsoDownloader,
     IsoFilesystem, MockDevice, MultiBootInitOptions, TargetSystem, WindowsUnattendOptions,
-    add_multiboot_iso, compute_file_checksums, create_freedos_usb, default_backend,
-    default_downloads_dir, init_multiboot_usb, inspect_image, list_multiboot_usb,
+    add_multiboot_iso, check_for_updates, compute_file_checksums, create_freedos_usb,
+    default_backend, default_downloads_dir, init_multiboot_usb, inspect_image, list_multiboot_usb,
     verify_against_checksum_file, verify_file_checksum,
 };
 use clap::{CommandFactory, Parser};
@@ -1001,6 +1001,81 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 println!("SHA-256: {}", c.sha256);
                 println!("SHA-512: {}", c.sha512);
                 println!("Elapsed: {:.2}s", c.elapsed_ms as f64 / 1000.0);
+            }
+            Ok(())
+        }
+
+        Commands::CheckUpdate { download, out_dir } => {
+            if !cli.json {
+                println!("→ Checking GitHub Releases for updates…");
+            }
+            let info = check_for_updates()?;
+
+            if !download {
+                if cli.json {
+                    print_json(&info)?;
+                } else if info.update_available {
+                    println!(
+                        "✓ New version available: v{} (current: v{})",
+                        info.latest_version, info.current_version
+                    );
+                    println!("  Release:  {}", info.release_url);
+                    if let Some(asset) = &info.recommended_asset {
+                        println!(
+                            "  Asset:    {} ({})",
+                            asset.name,
+                            format_bytes(asset.size_bytes)
+                        );
+                        println!("  Download: {}", asset.download_url);
+                    }
+                    println!("  Upgrade:  {}", info.upgrade_hint);
+                    println!(
+                        "  Tip:      run `beagle check-update --download` to fetch the installer"
+                    );
+                } else {
+                    println!(
+                        "✓ Beagle v{} is up to date (latest: v{})",
+                        info.current_version, info.latest_version
+                    );
+                }
+                return Ok(());
+            }
+
+            let asset = info.recommended_asset.as_ref().ok_or_else(|| {
+                BeagleError::DownloadError(format!(
+                    "no matching installer asset found for {}/{}; visit {}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    info.release_url
+                ))
+            })?;
+
+            let dl_opts = DownloadOptions {
+                output_dir: out_dir.unwrap_or_else(default_downloads_dir),
+                output_path: None,
+                resume: true,
+                verify_sha256: false,
+                overwrite: false,
+            };
+            let reporter = CliProgressReporter::new(cli.json, CliProgressMode::Download);
+            let downloader = IsoDownloader::new();
+            let dl_report =
+                downloader.download_url(&asset.download_url, None, &dl_opts, &reporter, &cancel)?;
+            reporter.finish();
+
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "update": info,
+                    "download": dl_report,
+                }))?;
+            } else {
+                println!(
+                    "✓ Downloaded {} ({}) to {}",
+                    asset.name,
+                    format_bytes(dl_report.total_bytes),
+                    dl_report.output_path.display()
+                );
+                println!("  SHA-256: {}", dl_report.sha256);
             }
             Ok(())
         }

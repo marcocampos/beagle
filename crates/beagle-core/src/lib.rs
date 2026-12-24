@@ -35,6 +35,7 @@ pub mod linux_boot;
 pub mod multiboot;
 pub mod partition;
 pub mod progress;
+pub mod update;
 pub mod windows;
 
 pub use checksum::{
@@ -66,5 +67,10 @@ pub use partition::{
 };
 pub use progress::{
     CancelToken, FlashStage, FnProgress, NoopProgress, ProgressEvent, ProgressReporter,
+};
+pub use update::{
+    CURRENT_VERSION, GITHUB_LATEST_RELEASE_URL, GITHUB_RELEASES_PAGE_URL, ReleaseAsset, SemVer,
+    UpdateCheckResult, check_for_updates, check_for_updates_from_url, parse_github_release_json,
+    select_recommended_asset, update_check_disabled_by_env,
 };
 pub use windows::{WimEditionInfo, WindowsUnattendOptions, inspect_wim_editions};

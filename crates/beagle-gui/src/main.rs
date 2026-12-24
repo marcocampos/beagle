@@ -6,8 +6,9 @@ mod tabs;
 mod worker;
 
 use beagle_core::{
-    BlockDevice, CancelToken, CatalogEntry, DeviceEvent, FileChecksums, FlashMode, FlashStage,
-    ImageInfo, IsoArch, IsoDownloader, IsoFilesystem, PartitionScheme, ProgressEvent, TargetSystem,
+    BlockDevice, CURRENT_VERSION, CancelToken, CatalogEntry, DeviceEvent, FileChecksums, FlashMode,
+    FlashStage, ImageInfo, IsoArch, IsoDownloader, IsoFilesystem, PartitionScheme, ProgressEvent,
+    TargetSystem, UpdateCheckResult, update_check_disabled_by_env,
 };
 use eframe::egui::{self, Color32, RichText};
 use elevate::{
@@ -17,7 +18,10 @@ use elevate::{
 use prefs::GuiPrefs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use worker::{BackgroundMsg, inspect_image_async, refresh_devices_async, start_device_watcher};
+use worker::{
+    BackgroundMsg, check_updates_async, inspect_image_async, refresh_devices_async,
+    start_device_watcher,
+};
 
 fn parse_initial_image_arg() -> Option<PathBuf> {
     std::env::args_os()
@@ -169,6 +173,14 @@ struct BeagleApp {
     active_run: Option<ActiveRun>,
     checksum_modal: Option<ChecksumModalState>,
 
+    // Application update check state
+    check_updates_on_startup: bool,
+    dismissed_update_version: Option<String>,
+    update_checking: bool,
+    update_info: Option<UpdateCheckResult>,
+    update_error: Option<String>,
+    update_modal_open: bool,
+
     // Shared progress & status state
     status_stage: String,
     progress_fraction: Option<f32>,
@@ -250,6 +262,13 @@ impl BeagleApp {
             active_run: None,
             checksum_modal: None,
 
+            check_updates_on_startup: prefs.check_updates_on_startup,
+            dismissed_update_version: prefs.dismissed_update_version,
+            update_checking: false,
+            update_info: None,
+            update_error: None,
+            update_modal_open: false,
+
             status_stage: "Ready".into(),
             progress_fraction: None,
             progress_detail: String::new(),
@@ -259,10 +278,25 @@ impl BeagleApp {
             show_log: false,
         };
 
+        if app.check_updates_on_startup && !update_check_disabled_by_env() {
+            app.update_checking = true;
+            check_updates_async(false, app.bg_tx.clone(), ctx.clone());
+        }
+
         if let Some(path) = initial_image {
             app.set_image_path(path, ctx);
         }
         app
+    }
+
+    pub(crate) fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        self.push_log("Checking GitHub Releases for Beagle updates...");
+        check_updates_async(true, self.bg_tx.clone(), ctx.clone());
     }
 
     fn save_prefs(&self) {
@@ -277,6 +311,8 @@ impl BeagleApp {
             dl_resume: self.dl_resume,
             dl_verify: self.dl_verify,
             dl_auto_switch_flash: self.dl_auto_switch_flash,
+            check_updates_on_startup: self.check_updates_on_startup,
+            dismissed_update_version: self.dismissed_update_version.clone(),
         }
         .save();
     }
@@ -380,6 +416,32 @@ impl BeagleApp {
                             self.image_info = None;
                             self.image_error = Some(err.clone());
                             self.push_log(format!("Image inspection failed: {err}"));
+                        }
+                    }
+                }
+                BackgroundMsg::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            if info.update_available {
+                                self.push_log(format!(
+                                    "Update available: Beagle v{} (current: v{})",
+                                    info.latest_version, info.current_version
+                                ));
+                            } else if manual {
+                                self.push_log(format!(
+                                    "Beagle v{} is up to date.",
+                                    info.current_version
+                                ));
+                            }
+                            self.update_error = None;
+                            self.update_info = Some(info);
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_error = Some(err.clone());
+                                self.push_log(format!("Update check failed: {err}"));
+                            }
                         }
                     }
                 }
@@ -677,6 +739,37 @@ impl eframe::App for BeagleApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Beagle").strong().size(20.0));
                     ui.weak("Bootable USB Creator");
+                    let has_update = self
+                        .update_info
+                        .as_ref()
+                        .is_some_and(|u| u.update_available);
+                    let ver_label = if self.update_checking {
+                        format!("v{CURRENT_VERSION} …")
+                    } else if let Some(ref info) = self.update_info
+                        && info.update_available
+                    {
+                        format!("⬆ v{}", info.latest_version)
+                    } else {
+                        format!("v{CURRENT_VERSION}")
+                    };
+                    let ver_text = if has_update {
+                        RichText::new(ver_label)
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(86, 204, 157))
+                    } else {
+                        RichText::new(ver_label).small()
+                    };
+                    if ui
+                        .add(egui::Button::new(ver_text).small())
+                        .on_hover_text("Check for Beagle updates")
+                        .clicked()
+                    {
+                        self.update_modal_open = true;
+                        if self.update_info.is_none() || self.update_error.is_some() {
+                            self.trigger_manual_update_check(ctx);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let theme_lbl = if self.dark_mode { "Light" } else { "Dark" };
                         if ui.small_button(theme_lbl).clicked() {
@@ -745,6 +838,47 @@ impl eframe::App for BeagleApp {
                         ui.selectable_value(&mut self.tab, ActiveTab::FreeDos, "FreeDOS");
                     });
                 });
+
+                // Non-intrusive update banner when a newer non-skipped release is available
+                if let Some(info) = self.update_info.clone()
+                    && info.update_available
+                    && self.dismissed_update_version.as_deref()
+                        != Some(info.latest_version.as_str())
+                {
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style())
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(86, 204, 157),
+                                    RichText::new(format!(
+                                        "⬆ Beagle v{} is available (current: v{})",
+                                        info.latest_version, info.current_version
+                                    ))
+                                    .strong()
+                                    .size(12.0),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Skip").clicked() {
+                                            self.dismissed_update_version =
+                                                Some(info.latest_version.clone());
+                                            self.save_prefs();
+                                        }
+                                        if ui.small_button("Open Release").clicked() {
+                                            ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                                        }
+                                        if ui.small_button("Details / Download").clicked() {
+                                            self.update_modal_open = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
             });
 
         // Bottom Shared Status / Progress / Log Panel
@@ -826,6 +960,7 @@ impl eframe::App for BeagleApp {
 
         self.render_confirmation_modal(ctx);
         self.render_checksum_modal(ctx);
+        self.render_update_modal(ctx);
     }
 }
 

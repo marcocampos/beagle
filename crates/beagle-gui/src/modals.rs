@@ -1,6 +1,8 @@
-use crate::elevate::{ChecksumUpdate, GuiJob, spawn_checksum_job};
-use crate::{BeagleApp, ChecksumModalState};
-use beagle_core::{CancelToken, parse_checksum_file};
+use crate::elevate::{
+    ChecksumUpdate, GuiJob, format_bytes_human, spawn_checksum_job, spawn_url_download_job,
+};
+use crate::{ActiveRun, BeagleApp, ChecksumModalState};
+use beagle_core::{CURRENT_VERSION, CancelToken, DownloadOptions, parse_checksum_file};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -239,6 +241,156 @@ impl BeagleApp {
         }
         if close {
             self.checksum_modal = None;
+        }
+    }
+
+    pub(crate) fn render_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.update_modal_open {
+            return;
+        }
+        let mut open = self.update_modal_open;
+        let is_running = self.active_run.is_some();
+        let mut trigger_check = false;
+        let mut download_asset: Option<(String, String)> = None;
+
+        egui::Window::new("Beagle Updates")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([480.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Installed version:");
+                    ui.monospace(format!("v{CURRENT_VERSION}"));
+                });
+
+                ui.add_space(4.0);
+                if self.update_checking {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking GitHub Releases for updates...");
+                    });
+                } else if let Some(ref err) = self.update_error {
+                    ui.colored_label(
+                        Color32::from_rgb(241, 70, 104),
+                        format!("Update check failed: {err}"),
+                    );
+                } else if let Some(info) = self.update_info.clone() {
+                    if info.update_available {
+                        ui.colored_label(
+                            Color32::from_rgb(86, 204, 157),
+                            RichText::new(format!(
+                                "New release available: v{}",
+                                info.latest_version
+                            ))
+                            .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!("Upgrade: {}", info.upgrade_hint)).size(12.0),
+                        );
+
+                        if let Some(ref asset) = info.recommended_asset {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Installer:");
+                                ui.monospace(format!(
+                                    "{} ({})",
+                                    asset.name,
+                                    format_bytes_human(asset.size_bytes)
+                                ));
+                            });
+                        }
+
+                        if let Some(ref notes) = info.release_notes {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Release Notes").strong().size(12.5));
+                            egui::ScrollArea::vertical()
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(notes).size(12.0));
+                                });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if let Some(ref asset) = info.recommended_asset
+                                && ui
+                                    .add_enabled(
+                                        !is_running,
+                                        egui::Button::new(format!("Download {}", asset.name)),
+                                    )
+                                    .clicked()
+                            {
+                                download_asset =
+                                    Some((asset.name.clone(), asset.download_url.clone()));
+                            }
+                            if ui.button("Open Release Page").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                            }
+                        });
+                    } else {
+                        ui.colored_label(
+                            Color32::from_rgb(86, 204, 157),
+                            RichText::new(format!(
+                                "You are up to date (latest: v{}).",
+                                info.latest_version
+                            ))
+                            .strong(),
+                        );
+                    }
+                } else {
+                    ui.weak("Click 'Check Now' to query GitHub Releases.");
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.check_updates_on_startup,
+                            "Check for updates on startup",
+                        )
+                        .changed()
+                    {
+                        self.save_prefs();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.update_checking, egui::Button::new("Check Now"))
+                            .clicked()
+                        {
+                            trigger_check = true;
+                        }
+                    });
+                });
+            });
+
+        self.update_modal_open = open;
+
+        if trigger_check {
+            self.trigger_manual_update_check(ctx);
+        }
+
+        if let Some((asset_name, url)) = download_asset {
+            self.update_modal_open = false;
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::channel();
+            let dl_opts = DownloadOptions {
+                output_dir: self.dl_output_dir.clone(),
+                output_path: None,
+                resume: true,
+                verify_sha256: false,
+                overwrite: false,
+            };
+            self.banner_result = None;
+            self.status_stage = format!("Downloading {asset_name}...");
+            self.progress_fraction = Some(0.0);
+            self.progress_detail.clear();
+            self.progress_file.clear();
+            self.push_log(format!("Downloading Beagle update: {asset_name} ({url})"));
+            spawn_url_download_job(url, dl_opts, cancel.clone(), tx, ctx.clone());
+            self.active_run = Some(ActiveRun { cancel, rx });
         }
     }
 }

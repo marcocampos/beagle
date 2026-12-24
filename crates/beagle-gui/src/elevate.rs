@@ -1088,6 +1088,45 @@ pub fn spawn_download_job(
     });
 }
 
+/// Downloads a direct URL (e.g., a GitHub Release installer) on a background thread.
+pub fn spawn_url_download_job(
+    url: String,
+    options: DownloadOptions,
+    cancel: CancelToken,
+    tx: Sender<JobUpdate>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let send = move |upd: JobUpdate| {
+            let _ = tx.send(upd);
+            ctx.request_repaint();
+        };
+
+        let downloader = IsoDownloader::new();
+        let reporter = FnProgress(|ev| send(JobUpdate::Progress(ev)));
+        match downloader.download_url(&url, None, &options, &reporter, &cancel) {
+            Ok(rep) => {
+                let summary = format!(
+                    "Downloaded {} ({})",
+                    rep.release.filename,
+                    format_bytes_human(rep.total_bytes)
+                );
+                let detail = format!(
+                    "Saved to {} • SHA-256: {}",
+                    rep.output_path.display(),
+                    &rep.sha256[..rep.sha256.len().min(16)]
+                );
+                send(JobUpdate::Finished {
+                    summary,
+                    detail,
+                    passed: true,
+                });
+            }
+            Err(e) => send(JobUpdate::Failed(e.to_string())),
+        }
+    });
+}
+
 /// Computes MD5, SHA-1, SHA-256, and SHA-512 for `path` on a background thread.
 pub fn spawn_checksum_job(
     path: PathBuf,

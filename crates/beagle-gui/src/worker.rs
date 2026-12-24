@@ -1,11 +1,12 @@
 use beagle_core::{
-    BlockDevice, CancelToken, DeviceEvent, DeviceFilter, ImageInfo, default_backend, inspect_image,
+    BlockDevice, CancelToken, DeviceEvent, DeviceFilter, ImageInfo, UpdateCheckResult,
+    check_for_updates, default_backend, inspect_image,
 };
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-/// Background messages sent by the device hotplug watcher and async image inspector.
+/// Background messages sent by the device hotplug watcher, image inspector, and update checker.
 #[derive(Debug)]
 pub enum BackgroundMsg {
     DeviceListSnapshot(Result<Vec<BlockDevice>, String>),
@@ -13,6 +14,10 @@ pub enum BackgroundMsg {
     ImageInspected {
         path: PathBuf,
         result: Result<ImageInfo, String>,
+    },
+    UpdateChecked {
+        manual: bool,
+        result: Result<UpdateCheckResult, String>,
     },
 }
 
@@ -64,6 +69,15 @@ pub fn inspect_image_async(path: PathBuf, tx: mpsc::Sender<BackgroundMsg>, ctx: 
     std::thread::spawn(move || {
         let result = inspect_image(&path).map_err(|e| e.to_string());
         let _ = tx.send(BackgroundMsg::ImageInspected { path, result });
+        ctx.request_repaint();
+    });
+}
+
+/// Checks GitHub Releases asynchronously for a newer Beagle release.
+pub fn check_updates_async(manual: bool, tx: mpsc::Sender<BackgroundMsg>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let result = check_for_updates().map_err(|e| e.to_string());
+        let _ = tx.send(BackgroundMsg::UpdateChecked { manual, result });
         ctx.request_repaint();
     });
 }

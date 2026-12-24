@@ -251,6 +251,16 @@ pub(crate) enum Commands {
         #[arg(long, short = 'c')]
         checksum_file: Option<PathBuf>,
     },
+    /// Check GitHub Releases for a newer version of Beagle (and optionally download the installer)
+    #[command(visible_alias = "update")]
+    CheckUpdate {
+        /// Download the matching platform installer for the latest release into --out-dir
+        #[arg(long)]
+        download: bool,
+        /// Output directory when --download is used (defaults to ~/Downloads)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
