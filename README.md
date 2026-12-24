@@ -306,6 +306,13 @@ python3 scripts/boot_test.py --iso Win7_x64.iso --firmware bios --bios-flag --si
 
 ---
 
+## 🤖 Built with LLMs
+
+> [!NOTE]
+> **Transparency notice:** This project was designed, implemented, and tested with the assistance of Large Language Models (LLMs), guided by human direction, real-hardware testing, and automated unit, integration, and QEMU BIOS/UEFI boot test suites. Because Beagle performs low-level block device writes, always verify your target device and back up important data before flashing.
+
+---
+
 ## 📄 License
 
 Dual-licensed under either [**MIT**](https://opensource.org/licenses/MIT) or [**Apache-2.0**](https://www.apache.org/licenses/LICENSE-2.0), at your option.
