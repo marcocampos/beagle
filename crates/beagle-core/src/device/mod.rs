@@ -370,7 +370,10 @@ impl DeviceHandle for FileDeviceHandle {
                     // Raw character devices (`/dev/rdiskN`) reject `F_FULLFSYNC` with ENOTTY.
                     // Issue `DKIOCSYNCHRONIZECACHE` (best-effort) + `fsync` fallback.
                     let fd = self.file.as_raw_fd();
+                    // SAFETY: `fd` is a valid open file descriptor; `DKIOCSYNCHRONIZECACHE` takes
+                    // no pointer argument and `fsync` operates strictly on the descriptor.
                     let _ = unsafe { libc::ioctl(fd, DKIOCSYNCHRONIZECACHE) };
+                    // SAFETY: `fd` is a valid open file descriptor.
                     let _ = unsafe { libc::fsync(fd) };
                 } else {
                     return Err(BeagleError::Io(err));

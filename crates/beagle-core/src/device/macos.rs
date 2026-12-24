@@ -251,6 +251,7 @@ pub(crate) fn parent_whole_disk(identifier: &str) -> Option<String> {
 
 fn enable_nocache(file: &std::fs::File) {
     // Best-effort F_NOCACHE on macOS for fast unbuffered raw disk writes & clean read-back verification.
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor and `F_NOCACHE` takes a single `c_int`.
     unsafe {
         libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
     }

@@ -193,6 +193,7 @@ impl DeviceBackend for LinuxBackend {
                     message: format!("invalid mount point path: {e}"),
                 }
             })?;
+            // SAFETY: `c_path` is a valid NUL-terminated C string; `flags == 0` performs a normal unmount.
             let rc = unsafe { libc::umount2(c_path.as_ptr(), 0) };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
@@ -225,6 +226,7 @@ impl DeviceBackend for LinuxBackend {
             .map_err(|e| map_open_error(e, &device.raw_path))?;
         // Invalidate the kernel block buffer cache so verification reads back from media.
         // Harmlessly returns ENOTTY on regular files (e.g., virtual disk images).
+        // SAFETY: `file.as_raw_fd()` is an open descriptor and `BLKFLSBUF` takes no pointer arg.
         let _ = unsafe { libc::ioctl(file.as_raw_fd(), BLKFLSBUF) };
         Ok(Box::new(FileDeviceHandle::new(
             file,
@@ -239,6 +241,7 @@ impl DeviceBackend for LinuxBackend {
             .write(true)
             .open(&device.raw_path)
             .map_err(|e| map_open_error(e, &device.raw_path))?;
+        // SAFETY: `file.as_raw_fd()` is an open descriptor and `BLKRRPART` takes no pointer arg.
         let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();

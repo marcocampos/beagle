@@ -142,6 +142,24 @@ pub fn extract_file_from_wim<R: Read + Seek>(
     read_wim_resource(source, file_entry, chunk_size, compression, &solid_containers)
 }
 
+/// Upper bound for a single WIM/ESD resource decompressed into memory (256 MiB).
+/// Prevents OOM panics from malformed/corrupt WIM headers while leaving huge headroom for
+/// Windows bootloaders, BCD hives, and WIM metadata resources.
+const MAX_WIM_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound for a solid WIM/ESD container's chunk table (at most 16M chunks -> 64 MiB table).
+const MAX_SOLID_CHUNKS: usize = 16 * 1024 * 1024;
+
+fn alloc_wim_buf(len: usize, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        BeagleError::WimError(format!(
+            "failed to allocate {len} bytes for WIM {label} (out of memory or corrupt header)"
+        ))
+    })?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
 fn read_wim_resource<R: Read + Seek>(
     source: &mut R,
     entry: &WimLookupEntry,
@@ -154,11 +172,19 @@ fn read_wim_resource<R: Read + Seek>(
         return read_solid_sub_resource(source, entry, solid_containers);
     }
 
-    let raw_size = entry.hdr.size_in_wim as usize;
-    let orig_size = entry.hdr.original_size as usize;
+    if entry.hdr.size_in_wim > MAX_WIM_RESOURCE_BYTES || entry.hdr.original_size > MAX_WIM_RESOURCE_BYTES {
+        return Err(BeagleError::WimError(format!(
+            "WIM resource size exceeds safe in-memory limit (compressed={}, original={}, max={MAX_WIM_RESOURCE_BYTES})",
+            entry.hdr.size_in_wim, entry.hdr.original_size
+        )));
+    }
+    let raw_size = usize::try_from(entry.hdr.size_in_wim)
+        .map_err(|_| BeagleError::WimError("WIM compressed resource size overflows usize".into()))?;
+    let orig_size = usize::try_from(entry.hdr.original_size)
+        .map_err(|_| BeagleError::WimError("WIM original resource size overflows usize".into()))?;
 
     source.seek(SeekFrom::Start(entry.hdr.offset))?;
-    let mut raw = vec![0u8; raw_size];
+    let mut raw = alloc_wim_buf(raw_size, "raw resource")?;
     source.read_exact(&mut raw)?;
 
     if (entry.hdr.flags & RESHDR_FLAG_COMPRESSED) == 0 {
@@ -166,6 +192,9 @@ fn read_wim_resource<R: Read + Seek>(
     }
     if orig_size == 0 {
         return Ok(Vec::new());
+    }
+    if chunk_size == 0 {
+        return Err(BeagleError::WimError("invalid WIM chunk size (0)".into()));
     }
     if compression == WimCompression::None {
         return Err(BeagleError::WimError(
@@ -175,7 +204,10 @@ fn read_wim_resource<R: Read + Seek>(
 
     let num_chunks = orig_size.div_ceil(chunk_size);
     let offset_entry_size = if orig_size > u32::MAX as usize { 8 } else { 4 };
-    let table_bytes = num_chunks.saturating_sub(1) * offset_entry_size;
+    let table_bytes = num_chunks
+        .saturating_sub(1)
+        .checked_mul(offset_entry_size)
+        .ok_or_else(|| BeagleError::WimError("WIM chunk table size overflow".into()))?;
     if table_bytes > raw.len() {
         return Err(BeagleError::WimError("truncated WIM chunk offset table".into()));
     }
@@ -193,7 +225,12 @@ fn read_wim_resource<R: Read + Seek>(
     let data = &raw[table_bytes..];
     chunk_ends.push(data.len());
 
-    let mut out = Vec::with_capacity(orig_size);
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_size).map_err(|_| {
+        BeagleError::WimError(format!(
+            "failed to allocate {orig_size} bytes for decompressed WIM resource"
+        ))
+    })?;
     let mut chunk_start = 0usize;
     for (idx, &chunk_end) in chunk_ends.iter().enumerate() {
         if chunk_end < chunk_start || chunk_end > data.len() {
@@ -256,16 +293,23 @@ fn read_solid_sub_resource<R: Read + Seek>(
     if sub_len == 0 {
         return Ok(Vec::new());
     }
+    if sub_len > MAX_WIM_RESOURCE_BYTES {
+        return Err(BeagleError::WimError(format!(
+            "solid WIM sub-resource size {sub_len} exceeds safe in-memory limit ({MAX_WIM_RESOURCE_BYTES})"
+        )));
+    }
+    let sub_end = sub_offset
+        .checked_add(sub_len)
+        .ok_or_else(|| BeagleError::WimError("solid WIM sub-resource offset overflow".into()))?;
 
     // Match the solid container covering this sub-resource (in standard ESDs, lookup entries
     // reference the container via solid offset or the unique covering solid block).
     let container = solid_containers
         .iter()
-        .find(|c| sub_offset.saturating_add(sub_len) <= c.hdr.original_size)
+        .find(|c| sub_end <= c.hdr.original_size)
         .ok_or_else(|| {
             BeagleError::WimError(format!(
-                "no solid WIM container covers sub-resource offset {sub_offset}..{}",
-                sub_offset + sub_len
+                "no solid WIM container covers sub-resource offset {sub_offset}..{sub_end}"
             ))
         })?;
 
@@ -277,12 +321,29 @@ fn read_solid_sub_resource<R: Read + Seek>(
     let solid_comp = WimCompression::from_solid_type(u32::from_le_bytes(
         solid_hdr[12..16].try_into().unwrap(),
     ))?;
-    if solid_chunk_size == 0 || sub_offset.saturating_add(sub_len) > solid_uncomp_size {
+    if solid_chunk_size == 0 || sub_end > solid_uncomp_size {
         return Err(BeagleError::WimError("invalid solid WIM block header".into()));
     }
 
-    let num_chunks = (solid_uncomp_size as usize).div_ceil(solid_chunk_size);
-    let mut chunk_sizes_raw = vec![0u8; num_chunks * 4];
+    let num_chunks_u64 = solid_uncomp_size.div_ceil(solid_chunk_size as u64);
+    let num_chunks = usize::try_from(num_chunks_u64)
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_SOLID_CHUNKS)
+        .ok_or_else(|| {
+            BeagleError::WimError(format!(
+                "invalid solid WIM chunk count ({num_chunks_u64}, max {MAX_SOLID_CHUNKS})"
+            ))
+        })?;
+    let table_bytes = num_chunks
+        .checked_mul(4)
+        .ok_or_else(|| BeagleError::WimError("solid WIM chunk table size overflow".into()))?;
+    if (16u64).saturating_add(table_bytes as u64) > container.hdr.size_in_wim {
+        return Err(BeagleError::WimError(
+            "solid WIM chunk table exceeds container size".into(),
+        ));
+    }
+
+    let mut chunk_sizes_raw = alloc_wim_buf(table_bytes, "solid chunk table")?;
     source.read_exact(&mut chunk_sizes_raw)?;
     let chunk_sizes: Vec<usize> = chunk_sizes_raw
         .as_chunks::<4>()
@@ -291,16 +352,32 @@ fn read_solid_sub_resource<R: Read + Seek>(
         .map(|c| u32::from_le_bytes(*c) as usize)
         .collect();
 
-    let first_chunk = (sub_offset as usize) / solid_chunk_size;
-    let last_chunk = ((sub_offset + sub_len - 1) as usize) / solid_chunk_size;
+    let first_chunk = usize::try_from(sub_offset / solid_chunk_size as u64)
+        .map_err(|_| BeagleError::WimError("solid WIM first_chunk overflow".into()))?;
+    let last_chunk = usize::try_from((sub_end - 1) / solid_chunk_size as u64)
+        .map_err(|_| BeagleError::WimError("solid WIM last_chunk overflow".into()))?;
+    if last_chunk >= chunk_sizes.len() {
+        return Err(BeagleError::WimError(
+            "solid WIM sub-resource chunk index out of bounds".into(),
+        ));
+    }
     let chunks_base_off = container.hdr.offset + 16 + (num_chunks as u64) * 4;
 
     let mut comp_off: u64 = chunks_base_off;
     for &sz in &chunk_sizes[..first_chunk] {
-        comp_off += sz as u64;
+        comp_off = comp_off
+            .checked_add(sz as u64)
+            .ok_or_else(|| BeagleError::WimError("solid WIM chunk offset overflow".into()))?;
     }
 
-    let mut out = Vec::with_capacity(sub_len as usize);
+    let sub_len_usize = usize::try_from(sub_len)
+        .map_err(|_| BeagleError::WimError("solid WIM sub-resource length overflows usize".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(sub_len_usize).map_err(|_| {
+        BeagleError::WimError(format!(
+            "failed to allocate {sub_len_usize} bytes for solid WIM sub-resource"
+        ))
+    })?;
     let mut chunk_buf = Vec::new();
     let mut decomp_buf = Vec::new();
 
@@ -1512,5 +1589,72 @@ fn lzms_x86_undo_filter(chunk: &mut [u8]) {
             }
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::wim::ResHdrShort;
+    use std::io::Cursor;
+
+    #[test]
+    fn wim_resource_rejects_oversized_corrupt_header_without_oom() {
+        let mut src = Cursor::new(vec![0u8; 64]);
+        let bad_entry = WimLookupEntry {
+            hdr: ResHdrShort {
+                size_in_wim: u64::MAX / 2,
+                flags: RESHDR_FLAG_COMPRESSED,
+                offset: 0,
+                original_size: u64::MAX / 2,
+            },
+            part_number: 1,
+            ref_count: 1,
+            hash: [0u8; 20],
+        };
+        let err = read_wim_resource(&mut src, &bad_entry, 32768, WimCompression::Lzx, &[])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds safe in-memory limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn solid_wim_rejects_corrupt_chunk_table_exceeding_container() {
+        // Construct a bogus solid header claiming 100 GiB uncompressed with 64-byte chunks
+        let mut container_bytes = vec![0u8; 64];
+        container_bytes[0..8].copy_from_slice(&(100u64 * 1024 * 1024 * 1024).to_le_bytes());
+        container_bytes[8..12].copy_from_slice(&64u32.to_le_bytes());
+        container_bytes[12..16].copy_from_slice(&3u32.to_le_bytes()); // LZMS
+
+        let container = WimLookupEntry {
+            hdr: ResHdrShort {
+                size_in_wim: container_bytes.len() as u64,
+                flags: RESHDR_FLAG_SOLID | RESHDR_FLAG_COMPRESSED,
+                offset: 0,
+                original_size: 100u64 * 1024 * 1024 * 1024,
+            },
+            part_number: 1,
+            ref_count: 1,
+            hash: [0u8; 20],
+        };
+        let sub_entry = WimLookupEntry {
+            hdr: ResHdrShort {
+                size_in_wim: 1024,
+                flags: RESHDR_FLAG_SOLID,
+                offset: 0,
+                original_size: 1024,
+            },
+            part_number: 1,
+            ref_count: 1,
+            hash: [0u8; 20],
+        };
+        let mut src = Cursor::new(container_bytes);
+        let err = read_solid_sub_resource(&mut src, &sub_entry, &[container]).unwrap_err();
+        assert!(
+            err.to_string().contains("chunk count") || err.to_string().contains("exceeds container"),
+            "unexpected error: {err}"
+        );
     }
 }

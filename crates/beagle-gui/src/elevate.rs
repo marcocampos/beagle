@@ -7,7 +7,7 @@ use beagle_core::{
     init_multiboot_usb,
 };
 use eframe::egui;
-use std::fs;
+use std::fs::{self, OpenOptions};
 #[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
@@ -15,13 +15,40 @@ use std::io::{BufRead, BufReader};
 use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-#[cfg(target_os = "macos")]
-use std::time::Duration;
-#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// RAII cleanup guard for temporary files created during elevated runs.
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Atomically creates a private (`0o600`, `O_EXCL`) file on disk.
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
 
 /// High-level job dispatched from the GUI to a background worker thread.
 #[derive(Debug, Clone)]
@@ -84,6 +111,7 @@ pub enum JobUpdate {
 
 /// Returns `true` when the GUI process already has effective root privileges.
 pub fn is_root() -> bool {
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall with no preconditions or pointer arguments.
     unsafe { libc::geteuid() == 0 }
 }
 
@@ -533,23 +561,32 @@ fn run_elevated_macos(
     cancel: &CancelToken,
     send: &dyn Fn(JobUpdate),
 ) {
-    let log_path = std::env::temp_dir().join(format!("beagle-gui-{}.ndjson", Uuid::new_v4()));
-    if let Err(e) = File::create(&log_path) {
+    let run_id = Uuid::new_v4();
+    let log_guard = TempFileGuard(std::env::temp_dir().join(format!("beagle-gui-{run_id}.ndjson")));
+    let cancel_guard =
+        TempFileGuard(std::env::temp_dir().join(format!("beagle-gui-cancel-{run_id}.flag")));
+
+    if let Err(e) = create_private_file(log_guard.path()) {
         send(JobUpdate::Failed(format!(
             "Failed to create temporary progress stream: {e}"
         )));
         return;
     }
 
-    // Build POSIX-quoted shell command redirecting stdout+stderr to `log_path` for live streaming
-    let mut cmd_parts = vec![shell_quote_posix(&cli_bin.to_string_lossy())];
+    // Build POSIX-quoted shell command passing `--cancel-file` (so non-root GUI can cancel the
+    // root `beagle` process cleanly without `EPERM`) and redirecting output to `log_guard`.
+    let mut cmd_parts = vec![
+        shell_quote_posix(&cli_bin.to_string_lossy()),
+        "--cancel-file".to_string(),
+        shell_quote_posix(&cancel_guard.path().to_string_lossy()),
+    ];
     for a in args {
         cmd_parts.push(shell_quote_posix(a));
     }
     let shell_cmd = format!(
         "{} > {} 2>&1",
         cmd_parts.join(" "),
-        shell_quote_posix(&log_path.to_string_lossy())
+        shell_quote_posix(&log_guard.path().to_string_lossy())
     );
     let script = format!(
         "do shell script \"{}\" with administrator privileges",
@@ -564,8 +601,9 @@ fn run_elevated_macos(
     {
         Ok(c) => c,
         Err(e) => {
-            let _ = fs::remove_file(&log_path);
-            send(JobUpdate::Failed(format!("Failed to launch macOS auth dialog: {e}")));
+            send(JobUpdate::Failed(format!(
+                "Failed to launch macOS auth dialog: {e}"
+            )));
             return;
         }
     };
@@ -577,24 +615,48 @@ fn run_elevated_macos(
 
     loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&log_path);
+            // Signal the elevated root `beagle` child cooperatively via the private cancel file so
+            // it stops writing cleanly instead of continuing as an orphaned root process.
+            let _ = create_private_file(cancel_guard.path());
+            let grace_deadline = Instant::now() + Duration::from_secs(3);
+            let mut exited = false;
+            while Instant::now() < grace_deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             send(JobUpdate::Failed("Operation cancelled by user.".into()));
             return;
         }
 
-        drain_file_lines(&log_path, &mut read_offset, &mut line_remainder, &mut all_output, send);
+        drain_file_lines(
+            log_guard.path(),
+            &mut read_offset,
+            &mut line_remainder,
+            &mut all_output,
+            send,
+        );
 
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Final drain after exit
-                drain_file_lines(&log_path, &mut read_offset, &mut line_remainder, &mut all_output, send);
+                drain_file_lines(
+                    log_guard.path(),
+                    &mut read_offset,
+                    &mut line_remainder,
+                    &mut all_output,
+                    send,
+                );
                 if !line_remainder.trim().is_empty() {
                     process_ndjson_line(line_remainder.trim(), send);
                     all_output.push_str(&line_remainder);
                 }
-                let _ = fs::remove_file(&log_path);
 
                 let mut osa_err = String::new();
                 if let Some(mut se) = child.stderr.take() {
@@ -613,8 +675,9 @@ fn run_elevated_macos(
                 std::thread::sleep(Duration::from_millis(80));
             }
             Err(e) => {
-                let _ = fs::remove_file(&log_path);
-                send(JobUpdate::Failed(format!("Elevated process wait failed: {e}")));
+                send(JobUpdate::Failed(format!(
+                    "Elevated process wait failed: {e}"
+                )));
                 return;
             }
         }
@@ -658,8 +721,14 @@ fn run_elevated_linux(
     cancel: &CancelToken,
     send: &dyn Fn(JobUpdate),
 ) {
+    let cancel_guard = TempFileGuard(
+        std::env::temp_dir().join(format!("beagle-gui-cancel-{}.flag", Uuid::new_v4())),
+    );
+
     let mut child = match Command::new("pkexec")
         .arg(cli_bin)
+        .arg("--cancel-file")
+        .arg(cancel_guard.path())
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -674,15 +743,29 @@ fn run_elevated_linux(
         }
     };
 
+    // Background bridge that creates `cancel_guard` as soon as the user clicks Cancel, even
+    // while `reader.lines()` is blocked waiting for stdout from the root `beagle` process.
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    let bridge_stop_bg = Arc::clone(&bridge_stop);
+    let cancel_bg = cancel.clone();
+    let cancel_path_bg = cancel_guard.path().to_path_buf();
+    let bridge = std::thread::spawn(move || {
+        while !bridge_stop_bg.load(Ordering::Acquire) {
+            if cancel_bg.is_cancelled() {
+                let _ = create_private_file(&cancel_path_bg);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
     let mut all_output = String::new();
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line_res in reader.lines() {
             if cancel.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                send(JobUpdate::Failed("Operation cancelled by user.".into()));
-                return;
+                let _ = create_private_file(cancel_guard.path());
+                break;
             }
             if let Ok(line) = line_res {
                 all_output.push_str(&line);
@@ -690,6 +773,27 @@ fn run_elevated_linux(
                 process_ndjson_line(line.trim(), send);
             }
         }
+    }
+
+    bridge_stop.store(true, Ordering::Release);
+    let _ = bridge.join();
+
+    if cancel.is_cancelled() {
+        let grace_deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < grace_deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        send(JobUpdate::Failed("Operation cancelled by user.".into()));
+        return;
     }
 
     let mut stderr_str = String::new();
@@ -703,7 +807,9 @@ fn run_elevated_linux(
             &all_output,
             &stderr_str,
         ))),
-        Err(e) => send(JobUpdate::Failed(format!("Elevated process wait failed: {e}"))),
+        Err(e) => send(JobUpdate::Failed(format!(
+            "Elevated process wait failed: {e}"
+        ))),
     }
 }
 

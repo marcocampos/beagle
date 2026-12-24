@@ -1,8 +1,10 @@
 use super::PartitionLayout;
 use crate::device::DeviceHandle;
+use crate::io_util::{align_up, read_exact_or_eof};
 use crate::{BeagleError, Result};
 use fatfs::{FatType, FileSystem, FormatVolumeOptions, FsOptions};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// Block cache unit size (32 KiB — matches Microsoft FAT32 cluster size for >=32 GiB drives,
@@ -35,6 +37,8 @@ pub struct AlignedPartitionIo<'a> {
     pos: u64,
     tick: u64,
     cache: BTreeMap<u64, CachedBlock>,
+    /// Pool of recycled 32 KiB block buffers to eliminate heap churn across evictions.
+    free_bufs: Vec<Vec<u8>>,
     flush_buf: Vec<u8>,
 }
 
@@ -49,7 +53,24 @@ impl<'a> AlignedPartitionIo<'a> {
             pos: 0,
             tick: 0,
             cache: BTreeMap::new(),
+            free_bufs: Vec::new(),
             flush_buf: Vec::new(),
+        }
+    }
+
+    fn take_buf(&mut self, len: usize) -> Vec<u8> {
+        if let Some(mut buf) = self.free_bufs.pop() {
+            buf.clear();
+            buf.resize(len, 0);
+            buf
+        } else {
+            vec![0u8; len]
+        }
+    }
+
+    fn recycle_buf(&mut self, buf: Vec<u8>) {
+        if self.free_bufs.len() < MAX_CACHED_BLOCKS && buf.capacity() >= CACHE_BLOCK_SIZE {
+            self.free_bufs.push(buf);
         }
     }
 
@@ -117,28 +138,28 @@ impl<'a> AlignedPartitionIo<'a> {
         entries.sort_unstable();
         let evict_count = entries.len() / 2;
         for &(_, idx) in &entries[..evict_count] {
-            self.cache.remove(&idx);
+            if let Some(removed) = self.cache.remove(&idx) {
+                self.recycle_buf(removed.data);
+            }
         }
         Ok(())
     }
 
     fn load_block(&mut self, block_idx: u64) -> io::Result<()> {
-        if self.cache.contains_key(&block_idx) {
-            let t = self.next_tick();
-            if let Some(b) = self.cache.get_mut(&block_idx) {
-                b.last_used = t;
-            }
+        if let Some(b) = self.cache.get_mut(&block_idx) {
+            self.tick = self.tick.wrapping_add(1);
+            b.last_used = self.tick;
             return Ok(());
         }
         self.ensure_cache_capacity()?;
 
         let (block_start, len) = self.block_bounds(block_idx);
         let aligned_len = align_up(len, self.sector_size);
-        let mut buf = vec![0u8; aligned_len];
+        let mut buf = self.take_buf(aligned_len);
 
         let abs_offset = self.base_offset + block_start;
         self.handle.seek(SeekFrom::Start(abs_offset))?;
-        read_all_or_eof(self.handle, &mut buf)?;
+        read_exact_or_eof(self.handle, &mut buf)?;
         buf.truncate(len);
 
         let t = self.next_tick();
@@ -279,17 +300,27 @@ impl Write for AlignedPartitionIo<'_> {
             let take = (block_total - in_block).min(max_write - done);
 
             // Fast path: full-block overwrite avoids reading the block from USB first!
-            if !self.cache.contains_key(&block_idx) && in_block == 0 && take == block_total {
-                self.ensure_cache_capacity()?;
-                let t = self.next_tick();
-                self.cache.insert(
-                    block_idx,
-                    CachedBlock {
-                        data: buf[done..done + take].to_vec(),
-                        dirty: true,
-                        last_used: t,
-                    },
-                );
+            if in_block == 0 && take == block_total {
+                if let Entry::Occupied(mut occ) = self.cache.entry(block_idx) {
+                    self.tick = self.tick.wrapping_add(1);
+                    let block = occ.get_mut();
+                    block.data[..take].copy_from_slice(&buf[done..done + take]);
+                    block.dirty = true;
+                    block.last_used = self.tick;
+                } else {
+                    self.ensure_cache_capacity()?;
+                    let mut block_data = self.take_buf(take);
+                    block_data.copy_from_slice(&buf[done..done + take]);
+                    let t = self.next_tick();
+                    self.cache.insert(
+                        block_idx,
+                        CachedBlock {
+                            data: block_data,
+                            dirty: true,
+                            last_used: t,
+                        },
+                    );
+                }
             } else {
                 self.load_block(block_idx)?;
                 let t = self.next_tick();
@@ -327,28 +358,6 @@ impl Seek for AlignedPartitionIo<'_> {
         self.pos = next as u64;
         Ok(self.pos)
     }
-}
-
-fn align_up(len: usize, sector_size: usize) -> usize {
-    let rem = len % sector_size;
-    if rem == 0 {
-        len
-    } else {
-        len + (sector_size - rem)
-    }
-}
-
-fn read_all_or_eof(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut done = 0;
-    while done < buf.len() {
-        match reader.read(&mut buf[done..]) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(done)
 }
 
 /// Sanitizes an arbitrary label into a valid 11-byte FAT32 uppercase volume label.

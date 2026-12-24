@@ -3,8 +3,10 @@
 use super::{BlockDevice, BusType, DeviceEvent, DeviceFilter, is_critical_mount};
 use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -60,6 +62,8 @@ unsafe extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> CFStringRef;
+    fn CFStringGetLength(the_string: CFStringRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetCString(
         the_string: CFStringRef,
         buffer: *mut c_char,
@@ -168,6 +172,7 @@ struct CfGuard(CFTypeRef);
 impl Drop for CfGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `CfGuard` exclusively owns one CoreFoundation retain count on `self.0`.
             unsafe { CFRelease(self.0) };
         }
     }
@@ -177,6 +182,7 @@ struct IoGuard(IoObject);
 impl Drop for IoGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: `IoGuard` exclusively owns one IOKit reference to `self.0`.
             unsafe {
                 IOObjectRelease(self.0);
             }
@@ -186,7 +192,9 @@ impl Drop for IoGuard {
 
 fn cf_str(s: &str) -> Option<CfGuard> {
     let cs = CString::new(s).ok()?;
-    let ptr = unsafe { CFStringCreateWithCString(ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
+    // SAFETY: `cs` is a valid NUL-terminated UTF-8 string; returns an owned CFStringRef or null.
+    let ptr =
+        unsafe { CFStringCreateWithCString(ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
     if ptr.is_null() {
         None
     } else {
@@ -198,36 +206,71 @@ fn cf_to_string(val: CFTypeRef) -> Option<String> {
     if val.is_null() {
         return None;
     }
+    // SAFETY: `val` is a valid non-null CFTypeRef checked by `CFGetTypeID` before CFString calls.
     unsafe {
         if CFGetTypeID(val) != CFStringGetTypeID() {
             return None;
         }
-        let mut buf = [0i8; 512];
+        // Fast path: stack buffer handles nearly all BSD names, models, and volume names.
+        let mut stack_buf = [0 as c_char; 512];
         if CFStringGetCString(
             val,
-            buf.as_mut_ptr(),
-            buf.len() as isize,
+            stack_buf.as_mut_ptr(),
+            stack_buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) != 0
+        {
+            return Some(
+                CStr::from_ptr(stack_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+
+        // Dynamic fallback for long CFStrings (>511 UTF-8 bytes) so nothing is silently dropped.
+        let utf16_len = CFStringGetLength(val);
+        if utf16_len <= 0 {
+            return Some(String::new());
+        }
+        let max_bytes = CFStringGetMaximumSizeForEncoding(utf16_len, K_CF_STRING_ENCODING_UTF8);
+        let alloc_len = usize::try_from(max_bytes).ok()?.checked_add(1)?;
+        // Guard against absurd CFString allocations (1 MiB cap for device metadata strings).
+        if alloc_len > 1024 * 1024 {
+            return None;
+        }
+        let mut heap_buf = vec![0 as c_char; alloc_len];
+        if CFStringGetCString(
+            val,
+            heap_buf.as_mut_ptr(),
+            heap_buf.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
         ) == 0
         {
             return None;
         }
-        Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        Some(
+            CStr::from_ptr(heap_buf.as_ptr())
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
 fn cf_dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
     let k = cf_str(key)?;
+    // SAFETY: `dict` is a valid CFDictionaryRef and `k.0` is a valid CFStringRef.
     let val = unsafe { CFDictionaryGetValue(dict, k.0) };
     cf_to_string(val)
 }
 
 fn cf_dict_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
     let k = cf_str(key)?;
+    // SAFETY: `dict` is a valid CFDictionaryRef and `k.0` is a valid CFStringRef.
     let val = unsafe { CFDictionaryGetValue(dict, k.0) };
     if val.is_null() {
         return None;
     }
+    // SAFETY: `val` is non-null and its CoreFoundation type ID is verified before `CFBooleanGetValue`.
     unsafe {
         if CFGetTypeID(val) != CFBooleanGetTypeID() {
             return None;
@@ -238,10 +281,12 @@ fn cf_dict_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
 
 fn cf_dict_u64(dict: CFDictionaryRef, key: &str) -> Option<u64> {
     let k = cf_str(key)?;
+    // SAFETY: `dict` is a valid CFDictionaryRef and `k.0` is a valid CFStringRef.
     let val = unsafe { CFDictionaryGetValue(dict, k.0) };
     if val.is_null() {
         return None;
     }
+    // SAFETY: `val` is non-null, type-checked as CFNumber, and `out` is a valid `i64` out-param.
     unsafe {
         if CFGetTypeID(val) != CFNumberGetTypeID() {
             return None;
@@ -261,22 +306,36 @@ fn cf_dict_u64(dict: CFDictionaryRef, key: &str) -> Option<u64> {
 
 fn collect_posix_mounts() -> HashMap<String, Vec<PathBuf>> {
     let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    // SAFETY: Passing null/0 queries the number of mounted filesystems without writing memory.
     let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count <= 0 {
         return map;
     }
 
-    let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; count as usize + 8];
-    let buf_bytes = (entries.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    let capacity = (count as usize).saturating_add(8);
+    let Some(byte_len) = capacity.checked_mul(std::mem::size_of::<libc::statfs>()) else {
+        return map;
+    };
+    let Ok(buf_bytes) = libc::c_int::try_from(byte_len) else {
+        return map;
+    };
+
+    // SAFETY: `libc::statfs` is a C POD struct where all-zero is a valid initial state.
+    let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
+    // SAFETY: `entries` holds `buf_bytes` writable bytes for `getfsstat`.
     let actual = unsafe { libc::getfsstat(entries.as_mut_ptr(), buf_bytes, libc::MNT_NOWAIT) };
     if actual <= 0 {
         return map;
     }
 
-    for st in &entries[..actual as usize] {
+    // Clamp to `entries.len()` in case additional filesystems mounted between the two calls.
+    let valid_count = (actual as usize).min(entries.len());
+    for st in &entries[..valid_count] {
+        // SAFETY: Kernel populates `f_mntfromname` and `f_mntonname` as NUL-terminated C strings.
         let from = unsafe { CStr::from_ptr(st.f_mntfromname.as_ptr()) }
             .to_string_lossy()
             .into_owned();
+        // SAFETY: Same as above for `f_mntonname`.
         let on = unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -304,6 +363,7 @@ fn inspect_io_ancestry(media: IoObject) -> (bool, Option<String>) {
 
     for _ in 0..12 {
         let mut parent: IoObject = 0;
+        // SAFETY: `cur` is a live IOKit registry entry handle and `plane` is a static C string.
         let kr = unsafe { IORegistryEntryGetParentEntry(cur, plane, &mut parent) };
         if kr != KERN_SUCCESS || parent == 0 {
             break;
@@ -311,6 +371,7 @@ fn inspect_io_ancestry(media: IoObject) -> (bool, Option<String>) {
         owned_guards.push(IoGuard(parent));
         cur = parent;
 
+        // SAFETY: `cur` is kept alive by `owned_guards`; all class names are static C literals.
         unsafe {
             if IOObjectConformsTo(cur, c"AppleAPFSContainer".as_ptr()) != 0
                 || IOObjectConformsTo(cur, c"AppleAPFSContainerScheme".as_ptr()) != 0
@@ -436,6 +497,7 @@ fn build_block_device_from_da_desc(
 /// Enumerates all whole block devices natively via IOKit (`IOMedia`) + DiskArbitration + `getfsstat`,
 /// with zero `diskutil` subprocesses.
 pub fn list_devices_native(filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
+    // SAFETY: `DASessionCreate` with null allocator returns an owned DASessionRef or null.
     let session = unsafe { DASessionCreate(ptr::null()) };
     if session.is_null() {
         return Err(BeagleError::PlatformError(
@@ -444,6 +506,7 @@ pub fn list_devices_native(filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
     }
     let _session_guard = CfGuard(session as CFTypeRef);
 
+    // SAFETY: `IOServiceMatching` takes a static C string and returns an owned mutable dictionary.
     let matching = unsafe { IOServiceMatching(c"IOMedia".as_ptr()) };
     if matching.is_null() {
         return Err(BeagleError::PlatformError(
@@ -451,11 +514,13 @@ pub fn list_devices_native(filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
         ));
     }
     if let Some(whole_key) = cf_str("Whole") {
+        // SAFETY: `matching` is non-null and `whole_key.0` / `kCFBooleanTrue` are valid CF types.
         unsafe { CFDictionarySetValue(matching, whole_key.0, kCFBooleanTrue) };
     }
 
     let mut iter: IoIterator = 0;
-    // IOServiceGetMatchingServices consumes one reference to `matching`
+    // SAFETY: `IOServiceGetMatchingServices` consumes one reference to `matching` (whether it
+    // succeeds or fails) and writes an owned iterator handle to `iter` on success.
     let kr = unsafe { IOServiceGetMatchingServices(0, matching as CFDictionaryRef, &mut iter) };
     if kr != KERN_SUCCESS {
         return Err(BeagleError::PlatformError(format!(
@@ -468,18 +533,21 @@ pub fn list_devices_native(filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
     let mut raw_entries: Vec<(BlockDevice, Option<String>)> = Vec::new();
 
     loop {
+        // SAFETY: `iter` is a live owned IOKit iterator; returns 0 when exhausted.
         let media = unsafe { IOIteratorNext(iter) };
         if media == 0 {
             break;
         }
         let _media_guard = IoGuard(media);
 
+        // SAFETY: `session` and `media` are valid owned handles.
         let disk = unsafe { DADiskCreateFromIOMedia(ptr::null(), session, media) };
         if disk.is_null() {
             continue;
         }
         let _disk_guard = CfGuard(disk as CFTypeRef);
 
+        // SAFETY: `disk` is a valid non-null `DADiskRef`.
         let desc = unsafe { DADiskCopyDescription(disk) };
         if desc.is_null() {
             continue;
@@ -556,13 +624,17 @@ extern "C" fn da_op_callback(_disk: DADiskRef, dissenter: DADissenterRef, contex
     if context.is_null() {
         return;
     }
+    // SAFETY: `context` points to the stack-pinned `DaOpContext` in `run_da_disk_op`, which
+    // remains alive and exclusively accessed on the current CFRunLoop thread until unscheduled.
     let ctx = unsafe { &mut *(context as *mut DaOpContext) };
     ctx.done = true;
     ctx.status = if dissenter.is_null() {
         0
     } else {
+        // SAFETY: `dissenter` was verified non-null by DiskArbitration.
         unsafe { DADissenterGetStatus(dissenter) }
     };
+    // SAFETY: `ctx.run_loop` is the active `CFRunLoopRef` for this thread.
     unsafe { CFRunLoopStop(ctx.run_loop) };
 }
 
@@ -575,6 +647,7 @@ pub fn eject_native(device: &BlockDevice) -> Result<()> {
 }
 
 fn run_da_disk_op(device: &BlockDevice, eject: bool) -> Result<()> {
+    // SAFETY: `DASessionCreate` with null allocator returns an owned DASessionRef or null.
     let session = unsafe { DASessionCreate(ptr::null()) };
     if session.is_null() {
         return Err(BeagleError::PlatformError(
@@ -586,6 +659,7 @@ fn run_da_disk_op(device: &BlockDevice, eject: bool) -> Result<()> {
     let bsd_c = CString::new(device.id.as_str()).map_err(|e| {
         BeagleError::PlatformError(format!("invalid BSD device id '{}': {e}", device.id))
     })?;
+    // SAFETY: `session` is valid and `bsd_c` is a NUL-terminated C string.
     let disk = unsafe { DADiskCreateFromBSDName(ptr::null(), session, bsd_c.as_ptr()) };
     if disk.is_null() {
         return Err(BeagleError::DeviceNotFound {
@@ -594,6 +668,7 @@ fn run_da_disk_op(device: &BlockDevice, eject: bool) -> Result<()> {
     }
     let _disk_guard = CfGuard(disk as CFTypeRef);
 
+    // SAFETY: Returns the borrowed CFRunLoop for the calling thread.
     let rl = unsafe { CFRunLoopGetCurrent() };
     let mut ctx = DaOpContext {
         done: false,
@@ -601,6 +676,8 @@ fn run_da_disk_op(device: &BlockDevice, eject: bool) -> Result<()> {
         run_loop: rl,
     };
 
+    // SAFETY: `session`, `disk`, and `rl` are valid; `ctx` stays pinned on this stack frame and
+    // is unscheduled before returning.
     unsafe {
         DASessionScheduleWithRunLoop(session, rl, kCFRunLoopDefaultMode);
         if eject {
@@ -667,27 +744,45 @@ struct WatchContext<'a> {
     filter: DeviceFilter,
     known_ids: HashSet<String>,
     on_event: &'a mut dyn FnMut(DeviceEvent),
+    run_loop: CFRunLoopRef,
+    panic_payload: Option<Box<dyn Any + Send>>,
 }
 
 extern "C" fn on_disk_appeared(disk: DADiskRef, context: *mut c_void) {
     if disk.is_null() || context.is_null() {
         return;
     }
+    // SAFETY: `context` points to the stack-pinned `WatchContext` in `watch_devices_native`,
+    // invoked synchronously on the same CFRunLoop thread before callbacks are unregistered.
     let ctx = unsafe { &mut *(context as *mut WatchContext<'_>) };
-    let desc = unsafe { DADiskCopyDescription(disk) };
-    if desc.is_null() {
+    if ctx.panic_payload.is_some() {
         return;
     }
-    let _desc_guard = CfGuard(desc as CFTypeRef);
 
-    let Some(dev) = build_block_device_from_da_desc(desc, false, Vec::new()) else {
-        return;
-    };
-    if !ctx.filter.matches(&dev) {
-        return;
-    }
-    if ctx.known_ids.insert(dev.id.clone()) {
-        (ctx.on_event)(DeviceEvent::Added { device: dev });
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `disk` was checked non-null and is provided by DiskArbitration.
+        let desc = unsafe { DADiskCopyDescription(disk) };
+        if desc.is_null() {
+            return;
+        }
+        let _desc_guard = CfGuard(desc as CFTypeRef);
+
+        let Some(dev) = build_block_device_from_da_desc(desc, false, Vec::new()) else {
+            return;
+        };
+        if !ctx.filter.matches(&dev) {
+            return;
+        }
+        if ctx.known_ids.insert(dev.id.clone()) {
+            (ctx.on_event)(DeviceEvent::Added { device: dev });
+        }
+    }));
+
+    if let Err(payload) = res {
+        ctx.panic_payload = Some(payload);
+        // SAFETY: Stops the active run loop so `watch_devices_native` unregisters cleanly and
+        // resumes unwinding back on the Rust side of the FFI boundary.
+        unsafe { CFRunLoopStop(ctx.run_loop) };
     }
 }
 
@@ -695,19 +790,34 @@ extern "C" fn on_disk_disappeared(disk: DADiskRef, context: *mut c_void) {
     if disk.is_null() || context.is_null() {
         return;
     }
+    // SAFETY: `context` points to the stack-pinned `WatchContext` in `watch_devices_native`.
     let ctx = unsafe { &mut *(context as *mut WatchContext<'_>) };
-    let bsd_ptr = unsafe { DADiskGetBSDName(disk) };
-    if bsd_ptr.is_null() {
+    if ctx.panic_payload.is_some() {
         return;
     }
-    let id = unsafe { CStr::from_ptr(bsd_ptr) }
-        .to_string_lossy()
-        .into_owned();
-    if ctx.known_ids.remove(&id) {
-        (ctx.on_event)(DeviceEvent::Removed {
-            device_path: PathBuf::from(format!("/dev/{id}")),
-            id,
-        });
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `disk` was checked non-null and is provided by DiskArbitration.
+        let bsd_ptr = unsafe { DADiskGetBSDName(disk) };
+        if bsd_ptr.is_null() {
+            return;
+        }
+        // SAFETY: DiskArbitration returns a valid NUL-terminated C string for the BSD name.
+        let id = unsafe { CStr::from_ptr(bsd_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        if ctx.known_ids.remove(&id) {
+            (ctx.on_event)(DeviceEvent::Removed {
+                device_path: PathBuf::from(format!("/dev/{id}")),
+                id,
+            });
+        }
+    }));
+
+    if let Err(payload) = res {
+        ctx.panic_payload = Some(payload);
+        // SAFETY: Stops the active run loop so `watch_devices_native` unregisters cleanly.
+        unsafe { CFRunLoopStop(ctx.run_loop) };
     }
 }
 
@@ -718,6 +828,7 @@ pub fn watch_devices_native(
     cancel: &CancelToken,
     on_event: &mut dyn FnMut(DeviceEvent),
 ) -> Result<()> {
+    // SAFETY: `DASessionCreate` with null allocator returns an owned DASessionRef or null.
     let session = unsafe { DASessionCreate(ptr::null()) };
     if session.is_null() {
         return Err(BeagleError::PlatformError(
@@ -726,27 +837,36 @@ pub fn watch_devices_native(
     }
     let _session_guard = CfGuard(session as CFTypeRef);
 
+    // SAFETY: Returns the borrowed CFRunLoop for the calling thread.
+    let rl = unsafe { CFRunLoopGetCurrent() };
     let mut ctx = WatchContext {
         filter: *filter,
         known_ids: HashSet::new(),
         on_event,
+        run_loop: rl,
+        panic_payload: None,
     };
 
-    let rl = unsafe { CFRunLoopGetCurrent() };
     let ctx_ptr = &mut ctx as *mut WatchContext<'_> as *mut c_void;
 
+    // SAFETY: `session` and `rl` are valid, `ctx` remains alive on this stack frame, and both
+    // callbacks are explicitly unregistered and unscheduled before `ctx` is dropped.
     unsafe {
         DARegisterDiskAppearedCallback(session, ptr::null(), on_disk_appeared, ctx_ptr);
         DARegisterDiskDisappearedCallback(session, ptr::null(), on_disk_disappeared, ctx_ptr);
         DASessionScheduleWithRunLoop(session, rl, kCFRunLoopDefaultMode);
 
-        while !cancel.is_cancelled() {
+        while !cancel.is_cancelled() && ctx.panic_payload.is_none() {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
         }
 
         DASessionUnscheduleFromRunLoop(session, rl, kCFRunLoopDefaultMode);
         DAUnregisterCallback(session, on_disk_appeared as *const c_void, ctx_ptr);
         DAUnregisterCallback(session, on_disk_disappeared as *const c_void, ctx_ptr);
+    }
+
+    if let Some(payload) = ctx.panic_payload.take() {
+        resume_unwind(payload);
     }
 
     Ok(())

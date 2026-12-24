@@ -14,7 +14,9 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -26,6 +28,10 @@ struct Cli {
     /// Emit machine-readable JSON output (NDJSON events during flash)
     #[arg(long, global = true)]
     json: bool,
+
+    /// Internal sentinel file path whose creation triggers cooperative cancellation (used by GUI elevation).
+    #[arg(long, global = true, hide = true)]
+    cancel_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -416,7 +422,41 @@ fn main() -> ExitCode {
     }
 }
 
+struct CancelWatcherGuard(Option<Arc<AtomicBool>>);
+
+impl Drop for CancelWatcherGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn spawn_cancel_file_watcher(
+    path: Option<PathBuf>,
+    cancel: &CancelToken,
+) -> CancelWatcherGuard {
+    let Some(cancel_path) = path else {
+        return CancelWatcherGuard(None);
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let token_bg = cancel.clone();
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if cancel_path.exists() {
+                token_bg.cancel();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    CancelWatcherGuard(Some(stop))
+}
+
 fn run(cli: Cli) -> beagle_core::Result<()> {
+    let root_cancel = CancelToken::new();
+    let _cancel_watcher = spawn_cancel_file_watcher(cli.cancel_file, &root_cancel);
     match cli.command {
         Commands::List { all } => {
             let backend = default_backend();
@@ -632,7 +672,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 ..FlashOptions::default()
             };
 
-            let cancel = CancelToken::new();
+            let cancel = root_cancel.clone();
             let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
 
             let reporter = FnProgress(|event: ProgressEvent| {
@@ -848,7 +888,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 eject,
                 safety,
             };
-            let cancel = CancelToken::new();
+            let cancel = root_cancel.clone();
             let reporter = FnProgress(|event: ProgressEvent| {
                 if cli.json {
                     if let Ok(line) = serde_json::to_string(&event) {
@@ -944,7 +984,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 safety,
             };
 
-            let cancel = CancelToken::new();
+            let cancel = root_cancel.clone();
             let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
             let reporter = FnProgress(|event: ProgressEvent| {
                 if cli.json {
@@ -1063,7 +1103,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             if !cli.json {
                 println!("Watching for block device events (Ctrl+C to stop)...");
             }
-            let cancel = CancelToken::new();
+            let cancel = root_cancel.clone();
             backend.watch_devices(&filter, &cancel, &mut |ev| {
                 if cli.json {
                     if let Ok(line) = serde_json::to_string(&ev) {
@@ -1229,7 +1269,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 overwrite: force,
             };
 
-            let cancel = CancelToken::new();
+            let cancel = root_cancel.clone();
             let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
             let reporter = FnProgress(|event: ProgressEvent| {
                 if cli.json {
@@ -1387,7 +1427,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                     eject,
                     safety,
                 };
-                let cancel = CancelToken::new();
+                let cancel = root_cancel.clone();
                 let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
                 let reporter = FnProgress(|event: ProgressEvent| {
                     if cli.json {
@@ -1525,7 +1565,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 let safety = DeviceSafetyPolicy {
                     allow_unsafe_target: allow_unsafe,
                 };
-                let cancel = CancelToken::new();
+                let cancel = root_cancel.clone();
                 let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
                 let reporter = FnProgress(|event: ProgressEvent| {
                     if cli.json {
@@ -1620,7 +1660,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             expected,
             checksum_file,
         } => {
-            let cancel = CancelToken::new();
+            let cancel = root_cancel.clone();
             let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
             let reporter = FnProgress(|event: ProgressEvent| {
                 if cli.json {

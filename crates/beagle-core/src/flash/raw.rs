@@ -2,25 +2,17 @@ use super::verify::{format_sha256_hex, verify_raw_device};
 use super::{FlashMode, FlashOptions, FlashReport};
 use crate::device::{BlockDevice, DeviceBackend};
 use crate::image::{ImageInfo, open_image_stream};
+use crate::io_util::{align_up, read_exact_or_eof};
 use crate::partition::ext4::append_linux_persistence_partition;
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::time::{Duration, Instant};
 
 /// 4 MiB aligned I/O buffer for optimal USB write throughput.
 pub(crate) const IO_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-
-pub(crate) fn align_up(len: usize, sector_size: usize) -> usize {
-    let rem = len % sector_size;
-    if rem == 0 {
-        len
-    } else {
-        len + (sector_size - rem)
-    }
-}
 
 pub fn flash_raw(
     backend: &dyn DeviceBackend,
@@ -55,7 +47,7 @@ pub fn flash_raw(
     loop {
         cancel.check()?;
 
-        let read_bytes = read_full_chunk(&mut *reader, &mut buf)?;
+        let read_bytes = read_exact_or_eof(&mut *reader, &mut buf)?;
         if read_bytes == 0 {
             break;
         }
@@ -201,17 +193,4 @@ pub fn flash_raw(
         verified,
         elapsed_ms: 0,
     })
-}
-
-fn read_full_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
 }

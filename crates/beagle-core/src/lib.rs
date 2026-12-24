@@ -6,6 +6,7 @@ pub mod error;
 pub mod flash;
 pub mod freedos;
 pub mod image;
+pub(crate) mod io_util;
 pub mod linux_boot;
 pub mod multiboot;
 pub mod partition;

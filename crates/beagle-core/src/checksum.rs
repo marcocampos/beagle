@@ -4,15 +4,18 @@
 //! implementations so zero additional crate dependencies are required.
 
 use crate::error::{BeagleError, Result};
+use crate::io_util::read_exact_or_eof;
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const HASH_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+/// Minimum file size to fan out the 4 hashers across worker threads (avoids thread overhead on tiny files).
+const PARALLEL_HASH_THRESHOLD: u64 = 512 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Supported cryptographic checksum algorithms.
@@ -184,38 +187,127 @@ pub fn compute_file_checksums(
     });
 
     let mut file = File::open(path)?;
-    let mut md5 = Md5::new();
-    let mut sha1 = Sha1::new();
-    let mut sha256 = Sha256::new();
-    let mut sha512 = Sha512::new();
-    let mut buf = vec![0u8; HASH_CHUNK_SIZE];
     let mut done: u64 = 0;
     let mut last_emit = Instant::now();
 
-    loop {
-        cancel.check()?;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        md5.update(chunk);
-        sha1.update(chunk);
-        sha256.update(chunk);
-        sha512.update(chunk);
-        done += n as u64;
+    let (md5_hex, sha1_hex, sha256_hex, sha512_hex) = if total < PARALLEL_HASH_THRESHOLD {
+        let mut md5 = Md5::new();
+        let mut sha1 = Sha1::new();
+        let mut sha256 = Sha256::new();
+        let mut sha512 = Sha512::new();
+        let mut buf = vec![0u8; HASH_CHUNK_SIZE.min(total.max(4096) as usize)];
 
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            let secs = started.elapsed().as_secs_f64().max(0.001);
-            progress.on_event(ProgressEvent::BytesProgress {
-                stage: FlashStage::Verifying,
-                bytes_done: done,
-                bytes_total: Some(total),
-                bytes_per_sec: done as f64 / secs,
-            });
-            last_emit = Instant::now();
+        loop {
+            cancel.check()?;
+            let n = read_exact_or_eof(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            md5.update(chunk);
+            sha1.update(chunk);
+            sha256.update(chunk);
+            sha512.update(chunk);
+            done += n as u64;
+
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                progress.on_event(ProgressEvent::BytesProgress {
+                    stage: FlashStage::Verifying,
+                    bytes_done: done,
+                    bytes_total: Some(total),
+                    bytes_per_sec: done as f64 / secs,
+                });
+                last_emit = Instant::now();
+            }
         }
-    }
+        (
+            to_hex(&md5.finalize()),
+            to_hex(&sha1.finalize()),
+            to_hex(&sha256.finalize()),
+            to_hex(&sha512.finalize()),
+        )
+    } else {
+        // Fan out MD5, SHA-1, and SHA-512 onto 3 scoped worker threads while the reader thread
+        // computes SHA-256 concurrently, sharing each 2 MiB chunk via zero-copy `Arc<[u8]>`.
+        std::thread::scope(|scope| -> Result<(String, String, String, String)> {
+            let (tx_md5, rx_md5) = mpsc::sync_channel::<Arc<[u8]>>(2);
+            let (tx_sha1, rx_sha1) = mpsc::sync_channel::<Arc<[u8]>>(2);
+            let (tx_sha512, rx_sha512) = mpsc::sync_channel::<Arc<[u8]>>(2);
+
+            let h_md5 = scope.spawn(move || {
+                let mut h = Md5::new();
+                while let Ok(chunk) = rx_md5.recv() {
+                    h.update(&chunk);
+                }
+                to_hex(&h.finalize())
+            });
+            let h_sha1 = scope.spawn(move || {
+                let mut h = Sha1::new();
+                while let Ok(chunk) = rx_sha1.recv() {
+                    h.update(&chunk);
+                }
+                to_hex(&h.finalize())
+            });
+            let h_sha512 = scope.spawn(move || {
+                let mut h = Sha512::new();
+                while let Ok(chunk) = rx_sha512.recv() {
+                    h.update(&chunk);
+                }
+                to_hex(&h.finalize())
+            });
+
+            let mut sha256 = Sha256::new();
+            let mut raw = vec![0u8; HASH_CHUNK_SIZE];
+            let read_res: Result<()> = loop {
+                if let Err(e) = cancel.check() {
+                    break Err(e);
+                }
+                let n = match read_exact_or_eof(&mut file, &mut raw) {
+                    Ok(n) => n,
+                    Err(e) => break Err(BeagleError::Io(e)),
+                };
+                if n == 0 {
+                    break Ok(());
+                }
+                let chunk: Arc<[u8]> = Arc::from(&raw[..n]);
+                let _ = tx_md5.send(Arc::clone(&chunk));
+                let _ = tx_sha1.send(Arc::clone(&chunk));
+                let _ = tx_sha512.send(Arc::clone(&chunk));
+                sha256.update(&chunk);
+
+                done += n as u64;
+                if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                    let secs = started.elapsed().as_secs_f64().max(0.001);
+                    progress.on_event(ProgressEvent::BytesProgress {
+                        stage: FlashStage::Verifying,
+                        bytes_done: done,
+                        bytes_total: Some(total),
+                        bytes_per_sec: done as f64 / secs,
+                    });
+                    last_emit = Instant::now();
+                }
+            };
+
+            // Close channels so worker threads exit cleanly even on cancellation or I/O error.
+            drop(tx_md5);
+            drop(tx_sha1);
+            drop(tx_sha512);
+
+            let md5_hex = h_md5
+                .join()
+                .map_err(|_| BeagleError::PlatformError("MD5 worker thread panicked".into()))?;
+            let sha1_hex = h_sha1
+                .join()
+                .map_err(|_| BeagleError::PlatformError("SHA-1 worker thread panicked".into()))?;
+            let sha512_hex = h_sha512
+                .join()
+                .map_err(|_| BeagleError::PlatformError("SHA-512 worker thread panicked".into()))?;
+
+            read_res?;
+            Ok((md5_hex, sha1_hex, to_hex(&sha256.finalize()), sha512_hex))
+        })?
+    };
 
     let secs = started.elapsed().as_secs_f64().max(0.001);
     progress.on_event(ProgressEvent::BytesProgress {
@@ -228,10 +320,10 @@ pub fn compute_file_checksums(
     Ok(FileChecksums {
         path: path.to_path_buf(),
         file_size: total,
-        md5: to_hex(&md5.finalize()),
-        sha1: to_hex(&sha1.finalize()),
-        sha256: to_hex(&sha256.finalize()),
-        sha512: to_hex(&sha512.finalize()),
+        md5: md5_hex,
+        sha1: sha1_hex,
+        sha256: sha256_hex,
+        sha512: sha512_hex,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -545,5 +637,37 @@ impl Sha1 {
         self.state[2] = self.state[2].wrapping_add(c);
         self.state[3] = self.state[3].wrapping_add(d);
         self.state[4] = self.state[4].wrapping_add(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::progress::NoopProgress;
+
+    #[test]
+    fn parallel_hash_pipeline_matches_sequential_reference() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("payload.bin");
+        // Exceeds PARALLEL_HASH_THRESHOLD (512 KiB) so the 4-way scoped pipeline executes.
+        let payload: Vec<u8> = (0..(1024 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+
+        let got = compute_file_checksums(&path, &NoopProgress, &CancelToken::new()).unwrap();
+
+        let mut md5 = Md5::new();
+        md5.update(&payload);
+        let mut sha1 = Sha1::new();
+        sha1.update(&payload);
+        let mut sha256 = Sha256::new();
+        sha256.update(&payload);
+        let mut sha512 = Sha512::new();
+        sha512.update(&payload);
+
+        assert_eq!(got.file_size, payload.len() as u64);
+        assert_eq!(got.md5, to_hex(&md5.finalize()));
+        assert_eq!(got.sha1, to_hex(&sha1.finalize()));
+        assert_eq!(got.sha256, to_hex(&sha256.finalize()));
+        assert_eq!(got.sha512, to_hex(&sha512.finalize()));
     }
 }

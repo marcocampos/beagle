@@ -1,5 +1,6 @@
-use super::raw::{IO_CHUNK_SIZE, align_up};
+use super::raw::IO_CHUNK_SIZE;
 use crate::device::{BlockDevice, DeviceBackend};
+use crate::io_util::{align_up, read_exact_or_eof};
 use crate::partition::PartitionLayout;
 use crate::partition::exfat::ExFatReader;
 use crate::partition::fat32::AlignedPartitionIo;
@@ -103,19 +104,6 @@ pub fn verify_raw_device(
     }
 
     Ok(())
-}
-
-fn read_exact_or_eof(reader: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
 }
 
 /// Verification strategy for a file written to a FAT32 volume in `Iso` mode.

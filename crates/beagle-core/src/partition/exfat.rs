@@ -2,7 +2,7 @@ use super::PartitionLayout;
 use super::fat32::AlignedPartitionIo;
 use crate::device::DeviceHandle;
 use crate::{BeagleError, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use uuid::Uuid;
 
@@ -858,17 +858,41 @@ impl<'a> ExFatReader<'a> {
         }
     }
 
-    fn read_chain_all(&mut self, first_cluster: u32, max_bytes: Option<u64>, no_fat_chain: bool) -> Result<Vec<u8>> {
+    fn read_chain_all(
+        &mut self,
+        first_cluster: u32,
+        max_bytes: Option<u64>,
+        no_fat_chain: bool,
+    ) -> Result<Vec<u8>> {
         if first_cluster < 2 {
             return Ok(Vec::new());
         }
+        let max_valid_cluster = self.geom.cluster_count.saturating_add(2);
         let cluster_size = self.geom.cluster_size as usize;
+        // Directory chains read into memory should never exceed 64 MiB (prevents OOM on corrupt volumes).
+        const MAX_DIR_CHAIN_BYTES: u64 = 64 * 1024 * 1024;
+        let cap_bytes = max_bytes
+            .unwrap_or(MAX_DIR_CHAIN_BYTES)
+            .min(MAX_DIR_CHAIN_BYTES);
         let mut out = Vec::new();
         let mut cur = first_cluster;
-        let mut remaining = max_bytes.unwrap_or(u64::MAX);
+        let mut remaining = cap_bytes;
         let mut buf = vec![0u8; cluster_size];
+        let mut visited: HashSet<u32> = HashSet::new();
 
         while remaining > 0 {
+            if cur < 2 || cur >= max_valid_cluster {
+                return Err(BeagleError::FilesystemError(format!(
+                    "exFAT cluster index {cur} out of bounds (max {})",
+                    max_valid_cluster.saturating_sub(1)
+                )));
+            }
+            if !visited.insert(cur) {
+                return Err(BeagleError::FilesystemError(format!(
+                    "corrupt exFAT FAT cluster cycle detected at cluster {cur}"
+                )));
+            }
+
             let off = self.geom.cluster_byte_offset(cur);
             self.io.seek(SeekFrom::Start(off))?;
             let to_read = (remaining as usize).min(cluster_size);
@@ -879,7 +903,9 @@ impl<'a> ExFatReader<'a> {
                 break;
             }
             if no_fat_chain {
-                cur += 1;
+                cur = cur.checked_add(1).ok_or_else(|| {
+                    BeagleError::FilesystemError("exFAT cluster index overflow".into())
+                })?;
             } else if let Some(next) = self.next_cluster(cur)? {
                 cur = next;
             } else {
@@ -989,13 +1015,29 @@ impl<'a> ExFatReader<'a> {
         if entry.data_length == 0 || entry.first_cluster < 2 {
             return Ok(0);
         }
+        let max_valid_cluster = self.geom.cluster_count.saturating_add(2);
         let cluster_size = self.geom.cluster_size as usize;
         let mut buf = vec![0u8; cluster_size];
         let mut cur = entry.first_cluster;
         let mut remaining = entry.data_length;
         let mut total = 0u64;
+        let mut clusters_visited = 0u32;
 
         while remaining > 0 {
+            if cur < 2 || cur >= max_valid_cluster {
+                return Err(BeagleError::FilesystemError(format!(
+                    "exFAT cluster index {cur} out of bounds while reading '{}'",
+                    entry.name
+                )));
+            }
+            clusters_visited = clusters_visited.saturating_add(1);
+            if clusters_visited > self.geom.cluster_count {
+                return Err(BeagleError::FilesystemError(format!(
+                    "corrupt exFAT cluster chain cycle while streaming '{}'",
+                    entry.name
+                )));
+            }
+
             let off = self.geom.cluster_byte_offset(cur);
             self.io.seek(SeekFrom::Start(off))?;
             let to_read = (remaining as usize).min(cluster_size);
@@ -1008,7 +1050,9 @@ impl<'a> ExFatReader<'a> {
                 break;
             }
             if entry.no_fat_chain {
-                cur += 1;
+                cur = cur.checked_add(1).ok_or_else(|| {
+                    BeagleError::FilesystemError("exFAT cluster index overflow".into())
+                })?;
             } else if let Some(next) = self.next_cluster(cur)? {
                 cur = next;
             } else {
@@ -1126,6 +1170,11 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
 
     let sector_shift = vbr[108];
     let spc_shift = vbr[109];
+    if !(9..=12).contains(&sector_shift) || (sector_shift as u32 + spc_shift as u32) > 25 {
+        return Err(BeagleError::FilesystemError(format!(
+            "invalid exFAT geometry shifts (sector_shift={sector_shift}, spc_shift={spc_shift})"
+        )));
+    }
     let sector_size = 1u32 << sector_shift;
     let sectors_per_cluster = 1u32 << spc_shift;
     let cluster_size = sector_size * sectors_per_cluster;
@@ -1164,18 +1213,32 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
             if first < 2 {
                 return Ok(Vec::new());
             }
+            let max_valid_cluster = geom.cluster_count.saturating_add(2);
             let max_cls = byte_len
                 .map(|b| b.div_ceil(cluster_size as u64) as usize)
                 .unwrap_or(geom.cluster_count as usize);
             let mut cls = Vec::new();
+            let mut visited: HashSet<u32> = HashSet::new();
             let mut cur = first;
             while cls.len() < max_cls {
+                if cur < 2 || cur >= max_valid_cluster {
+                    return Err(BeagleError::FilesystemError(format!(
+                        "exFAT cluster index {cur} out of bounds"
+                    )));
+                }
+                if !visited.insert(cur) {
+                    return Err(BeagleError::FilesystemError(format!(
+                        "corrupt exFAT FAT cluster cycle detected at cluster {cur}"
+                    )));
+                }
                 cls.push(cur);
                 if no_fat {
-                    cur += 1;
+                    cur = cur.checked_add(1).ok_or_else(|| {
+                        BeagleError::FilesystemError("exFAT cluster index overflow".into())
+                    })?;
                 } else {
                     let nxt = read_fat_entry(io, cur)?;
-                    if !(2..0xFFFF_FFF8).contains(&nxt) || nxt >= geom.cluster_count + 2 {
+                    if !(2..0xFFFF_FFF8).contains(&nxt) || nxt >= max_valid_cluster {
                         break;
                     }
                     cur = nxt;
@@ -1428,4 +1491,98 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
 
     io.flush_cache()?;
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceHandle;
+    use std::io::Cursor;
+
+    struct MemDevice {
+        inner: Cursor<Vec<u8>>,
+        sector_size: u32,
+    }
+
+    impl MemDevice {
+        fn new(size: usize) -> Self {
+            Self {
+                inner: Cursor::new(vec![0u8; size]),
+                sector_size: 512,
+            }
+        }
+    }
+
+    impl Read for MemDevice {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for MemDevice {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for MemDevice {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl DeviceHandle for MemDevice {
+        fn size_bytes(&self) -> u64 {
+            self.inner.get_ref().len() as u64
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.sector_size
+        }
+
+        fn sync_all_data(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn exfat_reader_detects_corrupt_fat_cluster_cycle() {
+        let mut dev = MemDevice::new(8 * 1024 * 1024);
+        let layout = PartitionLayout {
+            scheme: crate::partition::PartitionScheme::Gpt,
+            start_lba: 2048,
+            sector_count: (6 * 1024 * 1024) / 512,
+            sector_size: 512,
+            byte_offset: 2048 * 512,
+            byte_length: 6 * 1024 * 1024,
+            mbr_disk_signature: None,
+        };
+
+        let mut writer = ExFatBuilder::create(&mut dev, &layout, "CYCLE_TEST").unwrap();
+        writer.write_file_bytes("hello.txt", b"hello world").unwrap();
+        writer.finish().unwrap();
+
+        // Corrupt the root directory's FAT entry so it points back to itself (a 1-cluster cycle).
+        let (fat_offset, root_cl) = {
+            let reader = ExFatReader::open(&mut dev, &layout).unwrap();
+            (
+                reader.geom.fat_offset_sectors as u64 * reader.geom.sector_size as u64,
+                reader.root_first_cluster,
+            )
+        };
+        let fat_entry_abs = layout.byte_offset + fat_offset + root_cl as u64 * 4;
+        dev.seek(SeekFrom::Start(fat_entry_abs)).unwrap();
+        dev.write_all(&root_cl.to_le_bytes()).unwrap();
+
+        let mut reader = ExFatReader::open(&mut dev, &layout).unwrap();
+        let err = reader.list_dir("/").unwrap_err();
+        assert!(
+            err.to_string().contains("cycle"),
+            "expected FAT cycle error, got: {err}"
+        );
+    }
 }
