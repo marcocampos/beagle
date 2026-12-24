@@ -1,6 +1,7 @@
 use super::PartitionLayout;
 use super::fat32::AlignedPartitionIo;
 use crate::device::DeviceHandle;
+use crate::io_util::{le_u32, le_u64};
 use crate::{BeagleError, Result};
 use std::io::{Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -386,8 +387,8 @@ pub fn append_linux_persistence_partition(
     for slot in 0..4 {
         let off = 446 + slot * 16;
         let ptype = mbr[off + 4];
-        let pstart = u32::from_le_bytes(mbr[off + 8..off + 12].try_into().unwrap()) as u64;
-        let pcount = u32::from_le_bytes(mbr[off + 12..off + 16].try_into().unwrap()) as u64;
+        let pstart = le_u32(&mbr, off + 8) as u64;
+        let pcount = le_u32(&mbr, off + 12) as u64;
         if ptype == 0x00 || pcount == 0 {
             if first_free_mbr_slot.is_none() {
                 first_free_mbr_slot = Some(slot);
@@ -402,8 +403,8 @@ pub fn append_linux_persistence_partition(
 
     // Reserve space at end of disk for backup GPT if GPT is present
     let gpt_reserve_lbas: u64 = if has_gpt {
-        let num_entries = u32::from_le_bytes(lba1[80..84].try_into().unwrap()) as u64;
-        let entry_size = u32::from_le_bytes(lba1[84..88].try_into().unwrap()) as u64;
+        let num_entries = le_u32(&lba1, 80) as u64;
+        let entry_size = le_u32(&lba1, 84) as u64;
         let entries_secs = (num_entries * entry_size).div_ceil(sector_size);
         entries_secs + 1
     } else {
@@ -412,7 +413,9 @@ pub fn append_linux_persistence_partition(
 
     let last_usable_lba = total_lbas
         .checked_sub(1 + gpt_reserve_lbas)
-        .ok_or_else(|| BeagleError::PartitionError("disk too small for persistence partition".into()))?;
+        .ok_or_else(|| {
+            BeagleError::PartitionError("disk too small for persistence partition".into())
+        })?;
 
     // Check GPT entries too if GPT is present (and locate a free GPT slot)
     let mut gpt_entries_buf: Vec<u8> = Vec::new();
@@ -422,9 +425,9 @@ pub fn append_linux_persistence_partition(
     let mut free_gpt_slot: Option<usize> = None;
 
     if has_gpt {
-        gpt_entries_lba = u64::from_le_bytes(lba1[72..80].try_into().unwrap());
-        gpt_num_entries = u32::from_le_bytes(lba1[80..84].try_into().unwrap());
-        gpt_entry_size = u32::from_le_bytes(lba1[84..88].try_into().unwrap());
+        gpt_entries_lba = le_u64(&lba1, 72);
+        gpt_num_entries = le_u32(&lba1, 80);
+        gpt_entry_size = le_u32(&lba1, 84);
         if gpt_entry_size < 128 || gpt_num_entries == 0 || gpt_num_entries > 1024 {
             return Err(BeagleError::PartitionError(
                 "unsupported GPT entry geometry in hybrid ISO".into(),
@@ -437,13 +440,14 @@ pub fn append_linux_persistence_partition(
         handle.read_exact(&mut gpt_entries_buf)?;
 
         for i in 0..gpt_num_entries as usize {
-            let e = &gpt_entries_buf[i * gpt_entry_size as usize..(i + 1) * gpt_entry_size as usize];
+            let e =
+                &gpt_entries_buf[i * gpt_entry_size as usize..(i + 1) * gpt_entry_size as usize];
             if e[0..16].iter().all(|&b| b == 0) {
                 if free_gpt_slot.is_none() {
                     free_gpt_slot = Some(i);
                 }
             } else {
-                let end_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
+                let end_lba = le_u64(e, 40);
                 highest_end_lba = highest_end_lba.max(end_lba);
             }
         }
@@ -507,7 +511,7 @@ pub fn append_linux_persistence_partition(
         let entries_crc = crc32fast::hash(&gpt_entries_buf[..entries_bytes]);
         let entries_secs = (entries_bytes as u64).div_ceil(sector_size);
         let backup_entries_lba = total_lbas - 1 - entries_secs;
-        let hdr_size = u32::from_le_bytes(lba1[12..16].try_into().unwrap()) as usize;
+        let hdr_size = le_u32(&lba1, 12) as usize;
 
         // Update Primary GPT Header
         let mut prim = lba1.clone();
@@ -566,7 +570,8 @@ pub fn append_linux_persistence_partition(
                 byte_length: sector_count * sector_size,
                 mbr_disk_signature: None,
             };
-            let init = debian_persistence_conf.then_some(("persistence.conf", b"/ union\n".as_slice()));
+            let init =
+                debian_persistence_conf.then_some(("persistence.conf", b"/ union\n".as_slice()));
             format_ext4(handle, &layout, label, init)?;
             return Ok(layout);
         };

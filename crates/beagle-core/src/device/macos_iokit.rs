@@ -292,7 +292,11 @@ fn cf_dict_u64(dict: CFDictionaryRef, key: &str) -> Option<u64> {
             return None;
         }
         let mut out: i64 = 0;
-        if CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, &mut out as *mut i64 as *mut c_void) == 0
+        if CFNumberGetValue(
+            val,
+            K_CF_NUMBER_SINT64_TYPE,
+            &mut out as *mut i64 as *mut c_void,
+        ) == 0
         {
             return None;
         }
@@ -451,7 +455,9 @@ fn build_block_device_from_da_desc(
         || content.contains("APFS_Container")
         || protocol
             .as_deref()
-            .map(|p| p.eq_ignore_ascii_case("Disk Image") || p.eq_ignore_ascii_case("Virtual Interface"))
+            .map(|p| {
+                p.eq_ignore_ascii_case("Disk Image") || p.eq_ignore_ascii_case("Virtual Interface")
+            })
             .unwrap_or(false);
 
     let is_internal = cf_dict_bool(desc, "DADeviceInternal").unwrap_or(true);
@@ -719,7 +725,10 @@ fn run_da_disk_op(device: &BlockDevice, eject: bool) -> Result<()> {
     }
 
     if ctx.status != 0 {
-        let msg = format!("DiskArbitration dissenter status 0x{:08x}", ctx.status as u32);
+        let msg = format!(
+            "DiskArbitration dissenter status 0x{:08x}",
+            ctx.status as u32
+        );
         return Err(if eject {
             BeagleError::EjectFailed {
                 device: device.device_path.display().to_string(),

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -35,3 +35,10 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+significant_drop_in_scrutinee = "warn"
+significant_drop_tightening = "warn"
+redundant_clone = "warn"
+large_enum_variant = "warn"

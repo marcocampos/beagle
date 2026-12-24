@@ -1,9 +1,9 @@
+use crate::Result;
 use crate::flash::verify::{ExpectedFatFile, ExpectedFileCheck, format_sha256_hex};
 use crate::image::{ArchiveEntry, IsoArchive};
 use crate::partition::BGLINUX_LOADER_BIN;
 use crate::partition::fat32::create_fat_file;
 use crate::progress::CancelToken;
-use crate::Result;
 use fatfs::FileSystem;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, Write};
@@ -171,11 +171,7 @@ pub fn discover_linux_boot_entry(
         if r.read_to_string(&mut text).is_err() {
             continue;
         }
-        let cfg_dir = matched
-            .path
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .unwrap_or("");
+        let cfg_dir = matched.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
         // Expand one level of `INCLUDE <other.cfg>` lines
         let mut expanded = text.clone();
@@ -234,11 +230,7 @@ pub fn discover_linux_boot_entry(
 }
 
 /// Builds the 512-byte `BGLINUX.CFG` binary descriptor consumed by `BGLINUX.SYS`.
-pub fn build_bglinux_cfg(
-    has_initrd: bool,
-    cmdline: &str,
-    initrd_load_addr: u32,
-) -> [u8; 512] {
+pub fn build_bglinux_cfg(has_initrd: bool, cmdline: &str, initrd_load_addr: u32) -> [u8; 512] {
     let mut cfg = [0u8; 512];
     cfg[0..4].copy_from_slice(b"BGLX");
     cfg[4..15].copy_from_slice(b"BGLKERN BIN");

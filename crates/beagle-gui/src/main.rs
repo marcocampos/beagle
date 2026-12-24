@@ -441,7 +441,11 @@ impl BeagleApp {
                                 format_bytes_human(t),
                                 speed_mib
                             ),
-                            None => format!("{} ({:.1} MiB/s)", format_bytes_human(bytes_done), speed_mib),
+                            None => format!(
+                                "{} ({:.1} MiB/s)",
+                                format_bytes_human(bytes_done),
+                                speed_mib
+                            ),
                         };
                     }
                     ProgressEvent::FileProgress {
@@ -454,6 +458,7 @@ impl BeagleApp {
                     ProgressEvent::Warning { message } => {
                         self.push_log(format!("WARNING: {message}"));
                     }
+                    _ => {}
                 },
                 JobUpdate::Finished {
                     summary,
@@ -724,9 +729,21 @@ impl BeagleApp {
                                 .width(220.0)
                                 .selected_text(format!("{:?}", self.flash_mode))
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.flash_mode, FlashMode::Auto, "Auto (Recommended)");
-                                    ui.selectable_value(&mut self.flash_mode, FlashMode::Iso, "ISO Extract (FAT32 / exFAT)");
-                                    ui.selectable_value(&mut self.flash_mode, FlashMode::Raw, "Raw / DD Image");
+                                    ui.selectable_value(
+                                        &mut self.flash_mode,
+                                        FlashMode::Auto,
+                                        "Auto (Recommended)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.flash_mode,
+                                        FlashMode::Iso,
+                                        "ISO Extract (FAT32 / exFAT)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.flash_mode,
+                                        FlashMode::Raw,
+                                        "Raw / DD Image",
+                                    );
                                 });
                             ui.end_row();
 
@@ -739,9 +756,21 @@ impl BeagleApp {
                                     PartitionChoice::Mbr => "MBR (BIOS / Dual)",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.partition_choice, PartitionChoice::Auto, "Auto");
-                                    ui.selectable_value(&mut self.partition_choice, PartitionChoice::Gpt, "GPT (UEFI)");
-                                    ui.selectable_value(&mut self.partition_choice, PartitionChoice::Mbr, "MBR (BIOS / Dual)");
+                                    ui.selectable_value(
+                                        &mut self.partition_choice,
+                                        PartitionChoice::Auto,
+                                        "Auto",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.partition_choice,
+                                        PartitionChoice::Gpt,
+                                        "GPT (UEFI)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.partition_choice,
+                                        PartitionChoice::Mbr,
+                                        "MBR (BIOS / Dual)",
+                                    );
                                 });
                             ui.end_row();
 
@@ -754,9 +783,21 @@ impl BeagleApp {
                                     TargetSystem::Bios => "Legacy BIOS / CSM",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.target_system, TargetSystem::Auto, "Auto");
-                                    ui.selectable_value(&mut self.target_system, TargetSystem::Uefi, "UEFI (non-CSM)");
-                                    ui.selectable_value(&mut self.target_system, TargetSystem::Bios, "Legacy BIOS / CSM");
+                                    ui.selectable_value(
+                                        &mut self.target_system,
+                                        TargetSystem::Auto,
+                                        "Auto",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.target_system,
+                                        TargetSystem::Uefi,
+                                        "UEFI (non-CSM)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.target_system,
+                                        TargetSystem::Bios,
+                                        "Legacy BIOS / CSM",
+                                    );
                                 });
                             ui.end_row();
 
@@ -769,9 +810,21 @@ impl BeagleApp {
                                     IsoFilesystem::Exfat => "exFAT + UEFI ESP (no 4 GiB limit)",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.iso_fs, IsoFilesystem::Auto, "Auto (FAT32 / exFAT)");
-                                    ui.selectable_value(&mut self.iso_fs, IsoFilesystem::Fat32, "FAT32 (auto WIM split)");
-                                    ui.selectable_value(&mut self.iso_fs, IsoFilesystem::Exfat, "exFAT + UEFI ESP (no 4 GiB limit)");
+                                    ui.selectable_value(
+                                        &mut self.iso_fs,
+                                        IsoFilesystem::Auto,
+                                        "Auto (FAT32 / exFAT)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.iso_fs,
+                                        IsoFilesystem::Fat32,
+                                        "FAT32 (auto WIM split)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.iso_fs,
+                                        IsoFilesystem::Exfat,
+                                        "exFAT + UEFI ESP (no 4 GiB limit)",
+                                    );
                                 });
                             ui.end_row();
 
@@ -823,20 +876,37 @@ impl BeagleApp {
                             );
                         } else {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Windows 10/11 Unattended & Bypasses").strong());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Recommended").clicked() {
-                                        self.win_bypass_hw = true;
-                                        self.win_bypass_msa = true;
-                                        self.win_disable_privacy = true;
-                                        self.win_disable_bitlocker = true;
-                                    }
-                                });
+                                ui.label(
+                                    RichText::new("Windows 10/11 Unattended & Bypasses").strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Recommended").clicked() {
+                                            self.win_bypass_hw = true;
+                                            self.win_bypass_msa = true;
+                                            self.win_disable_privacy = true;
+                                            self.win_disable_bitlocker = true;
+                                        }
+                                    },
+                                );
                             });
-                            ui.checkbox(&mut self.win_bypass_hw, "Bypass TPM 2.0, Secure Boot & 4 GiB RAM checks");
-                            ui.checkbox(&mut self.win_bypass_msa, "Bypass Microsoft Account (online) requirement");
-                            ui.checkbox(&mut self.win_disable_privacy, "Skip OOBE privacy & telemetry questions");
-                            ui.checkbox(&mut self.win_disable_bitlocker, "Disable automatic BitLocker encryption");
+                            ui.checkbox(
+                                &mut self.win_bypass_hw,
+                                "Bypass TPM 2.0, Secure Boot & 4 GiB RAM checks",
+                            );
+                            ui.checkbox(
+                                &mut self.win_bypass_msa,
+                                "Bypass Microsoft Account (online) requirement",
+                            );
+                            ui.checkbox(
+                                &mut self.win_disable_privacy,
+                                "Skip OOBE privacy & telemetry questions",
+                            );
+                            ui.checkbox(
+                                &mut self.win_disable_bitlocker,
+                                "Disable automatic BitLocker encryption",
+                            );
                             ui.horizontal(|ui| {
                                 ui.label("Local Admin username:");
                                 ui.add(
@@ -888,7 +958,8 @@ impl BeagleApp {
                             {
                                 self.win_driver_dirs.push(dir);
                             }
-                            if !self.win_driver_dirs.is_empty() && ui.small_button("Clear").clicked()
+                            if !self.win_driver_dirs.is_empty()
+                                && ui.small_button("Clear").clicked()
                             {
                                 self.win_driver_dirs.clear();
                             }
@@ -922,7 +993,10 @@ impl BeagleApp {
                         );
                         if self.enable_persistence {
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.persist_use_all_free, "Use all remaining space");
+                                ui.checkbox(
+                                    &mut self.persist_use_all_free,
+                                    "Use all remaining space",
+                                );
                                 if !self.persist_use_all_free {
                                     ui.add(
                                         egui::DragValue::new(&mut self.persist_mib)
@@ -947,13 +1021,16 @@ impl BeagleApp {
 
         ui.add_space(10.0);
 
-        let can_start = enabled && self.selected_device().is_some() && self.image_path.is_some() && !self.image_inspecting;
+        let can_start = enabled
+            && self.selected_device().is_some()
+            && self.image_path.is_some()
+            && !self.image_inspecting;
         let start_btn = egui::Button::new(RichText::new("START FLASH").strong().size(15.0))
             .min_size(Vec2::new(ui.available_width(), 36.0));
-        if ui.add_enabled(can_start, start_btn).clicked() {
-            let dev = self.selected_device().unwrap().clone();
-            let image = self.image_path.clone().unwrap();
-
+        if ui.add_enabled(can_start, start_btn).clicked()
+            && let (Some(dev), Some(image)) =
+                (self.selected_device().cloned(), self.image_path.clone())
+        {
             let unattend = WindowsUnattendOptions {
                 bypass_hardware_checks: self.win_bypass_hw,
                 bypass_msa: self.win_bypass_msa,
@@ -982,11 +1059,13 @@ impl BeagleApp {
                 },
                 windows_unattend: unattend,
                 win_driver_dirs: self.win_driver_dirs.clone(),
-                persist_mib: self.enable_persistence.then_some(if self.persist_use_all_free {
-                    0
-                } else {
-                    self.persist_mib
-                }),
+                persist_mib: self
+                    .enable_persistence
+                    .then_some(if self.persist_use_all_free {
+                        0
+                    } else {
+                        self.persist_mib
+                    }),
                 persist_label: (self.enable_persistence && !self.persist_label.trim().is_empty())
                     .then(|| self.persist_label.trim().to_string()),
                 ..FlashOptions::default()
@@ -1041,7 +1120,8 @@ impl BeagleApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Initial ISO files (/isos/):").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !self.mb_initial_isos.is_empty() && ui.small_button("Clear").clicked()
+                            if !self.mb_initial_isos.is_empty()
+                                && ui.small_button("Clear").clicked()
                             {
                                 self.mb_initial_isos.clear();
                             }
@@ -1081,10 +1161,15 @@ impl BeagleApp {
         ui.add_space(8.0);
         let can_target = enabled && self.selected_device().is_some();
 
-        let init_btn = egui::Button::new(RichText::new("INITIALIZE MULTI-BOOT USB").strong().size(14.5))
-            .min_size(Vec2::new(ui.available_width(), 34.0));
-        if ui.add_enabled(can_target, init_btn).clicked() {
-            let dev = self.selected_device().unwrap().clone();
+        let init_btn = egui::Button::new(
+            RichText::new("INITIALIZE MULTI-BOOT USB")
+                .strong()
+                .size(14.5),
+        )
+        .min_size(Vec2::new(ui.available_width(), 34.0));
+        if ui.add_enabled(can_target, init_btn).clicked()
+            && let Some(dev) = self.selected_device().cloned()
+        {
             let label = if self.mb_label.trim().is_empty() {
                 "BEAGLE_MB".to_string()
             } else {
@@ -1123,14 +1208,15 @@ impl BeagleApp {
         }
 
         ui.add_space(6.0);
-        let add_btn = egui::Button::new(RichText::new("ADD ISO TO EXISTING MULTI-BOOT USB...").size(13.0))
-            .min_size(Vec2::new(ui.available_width(), 30.0));
+        let add_btn =
+            egui::Button::new(RichText::new("ADD ISO TO EXISTING MULTI-BOOT USB...").size(13.0))
+                .min_size(Vec2::new(ui.available_width(), 30.0));
         if ui.add_enabled(can_target, add_btn).clicked()
             && let Some(iso) = rfd::FileDialog::new()
                 .add_filter("ISO Images", &["iso"])
                 .pick_file()
+            && let Some(dev) = self.selected_device().cloned()
         {
-            let dev = self.selected_device().unwrap().clone();
             let job = GuiJob::MultiBootAdd {
                 target: dev.device_path.to_string_lossy().into_owned(),
                 iso,
@@ -1148,13 +1234,12 @@ impl BeagleApp {
             .show(ui, |ui| {
                 ui.label(RichText::new("Official OS ISO Catalog").strong());
                 ui.add_space(4.0);
-                ui.weak("Resolves official upstream download links & SHA-256 checksums dynamically.");
+                ui.weak(
+                    "Resolves official upstream download links & SHA-256 checksums dynamically.",
+                );
                 ui.add_space(6.0);
 
-                let selected_entry = self
-                    .catalog
-                    .get(self.selected_catalog_idx)
-                    .cloned();
+                let selected_entry = self.catalog.get(self.selected_catalog_idx).cloned();
                 let selected_name = selected_entry
                     .as_ref()
                     .map(|e| format!("{} — {} ({})", e.name, e.variant, e.version))
@@ -1358,7 +1443,10 @@ impl BeagleApp {
                 self.pending_confirm = Some(PendingConfirmation {
                     title: "Confirm Download & Destructive USB Flash".into(),
                     summary_lines: vec![
-                        format!("OS:     {} ({}, {})", entry.name, entry.variant, self.dl_arch),
+                        format!(
+                            "OS:     {} ({}, {})",
+                            entry.name, entry.variant, self.dl_arch
+                        ),
                         format!("Cache:  {}", self.dl_output_dir.display()),
                         format!(
                             "Target: {} ({}, {})",
@@ -1414,8 +1502,9 @@ impl BeagleApp {
         let can_start = enabled && self.selected_device().is_some();
         let btn = egui::Button::new(RichText::new("START DISK CHECK").strong().size(15.0))
             .min_size(Vec2::new(ui.available_width(), 36.0));
-        if ui.add_enabled(can_start, btn).clicked() {
-            let dev = self.selected_device().unwrap().clone();
+        if ui.add_enabled(can_start, btn).clicked()
+            && let Some(dev) = self.selected_device().cloned()
+        {
             let mode = if self.check_full {
                 DiskCheckMode::FullBadBlocks {
                     passes: self.check_passes,
@@ -1456,13 +1545,18 @@ impl BeagleApp {
             .show(ui, |ui| {
                 ui.label(RichText::new("FreeDOS Bootable USB (Legacy BIOS)").strong());
                 ui.add_space(4.0);
-                ui.weak("Creates an MBR + FAT32 bootable DOS drive for BIOS/firmware flashing tools.");
+                ui.weak(
+                    "Creates an MBR + FAT32 bootable DOS drive for BIOS/firmware flashing tools.",
+                );
                 ui.add_space(6.0);
 
                 ui.add_enabled_ui(enabled, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Volume label:");
-                        ui.add(egui::TextEdit::singleline(&mut self.freedos_label).desired_width(180.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.freedos_label)
+                                .desired_width(180.0),
+                        );
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -1489,7 +1583,9 @@ impl BeagleApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Extra Files / Firmware Utilities").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !self.freedos_extra_paths.is_empty() && ui.small_button("Clear").clicked() {
+                            if !self.freedos_extra_paths.is_empty()
+                                && ui.small_button("Clear").clicked()
+                            {
                                 self.freedos_extra_paths.clear();
                             }
                             if ui.small_button("+ Folder").clicked()
@@ -1524,8 +1620,9 @@ impl BeagleApp {
         let can_start = enabled && self.selected_device().is_some();
         let btn = egui::Button::new(RichText::new("CREATE FREEDOS USB").strong().size(15.0))
             .min_size(Vec2::new(ui.available_width(), 36.0));
-        if ui.add_enabled(can_start, btn).clicked() {
-            let dev = self.selected_device().unwrap().clone();
+        if ui.add_enabled(can_start, btn).clicked()
+            && let Some(dev) = self.selected_device().cloned()
+        {
             let options = FreeDosOptions {
                 volume_label: if self.freedos_label.trim().is_empty() {
                     "BEAGLE_DOS".into()
@@ -1574,7 +1671,10 @@ impl BeagleApp {
                     for (idx, line) in pending.summary_lines.iter().enumerate() {
                         if idx + 1 == pending.summary_lines.len() {
                             ui.add_space(6.0);
-                            ui.colored_label(Color32::from_rgb(245, 101, 101), RichText::new(line).strong());
+                            ui.colored_label(
+                                Color32::from_rgb(245, 101, 101),
+                                RichText::new(line).strong(),
+                            );
                         } else {
                             ui.label(line);
                         }
@@ -1586,7 +1686,9 @@ impl BeagleApp {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let erase_btn = egui::Button::new(
-                                RichText::new("Erase & Start").strong().color(Color32::WHITE),
+                                RichText::new("Erase & Start")
+                                    .strong()
+                                    .color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(200, 48, 48));
                             if ui.add(erase_btn).clicked() {
@@ -1694,7 +1796,10 @@ impl BeagleApp {
                             });
 
                         if let Some(ref msg) = modal.copied_label {
-                            ui.colored_label(Color32::from_rgb(86, 204, 157), RichText::new(msg).small());
+                            ui.colored_label(
+                                Color32::from_rgb(86, 204, 157),
+                                RichText::new(msg).small(),
+                            );
                         }
 
                         ui.add_space(8.0);
@@ -1702,28 +1807,33 @@ impl BeagleApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Verify against expected hash:").strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Load SHA256SUMS...").clicked()
-                                    && let Some(sums_path) = rfd::FileDialog::new().pick_file()
-                                    && let Ok(text) = std::fs::read_to_string(&sums_path)
-                                {
-                                    let entries = parse_checksum_file(&text);
-                                    if let Some((_, _, hex)) = entries.into_iter().find(|(f, _, _)| {
-                                        std::path::Path::new(f)
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(f)
-                                            .eq_ignore_ascii_case(fname)
-                                    }) {
-                                        modal.compare_input = hex;
-                                    } else {
-                                        modal.copied_label = Some(format!(
-                                            "'{fname}' not found in {}",
-                                            sums_path.display()
-                                        ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Load SHA256SUMS...").clicked()
+                                        && let Some(sums_path) = rfd::FileDialog::new().pick_file()
+                                        && let Ok(text) = std::fs::read_to_string(&sums_path)
+                                    {
+                                        let entries = parse_checksum_file(&text);
+                                        if let Some((_, _, hex)) =
+                                            entries.into_iter().find(|(f, _, _)| {
+                                                std::path::Path::new(f)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or(f)
+                                                    .eq_ignore_ascii_case(fname)
+                                            })
+                                        {
+                                            modal.compare_input = hex;
+                                        } else {
+                                            modal.copied_label = Some(format!(
+                                                "'{fname}' not found in {}",
+                                                sums_path.display()
+                                            ));
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
                         });
                         ui.add(
                             egui::TextEdit::singleline(&mut modal.compare_input)
@@ -1765,7 +1875,11 @@ impl BeagleApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let lbl = if modal.rx.is_some() { "Cancel" } else { "Close" };
+                            let lbl = if modal.rx.is_some() {
+                                "Cancel"
+                            } else {
+                                "Close"
+                            };
                             if ui.button(lbl).clicked() {
                                 modal.cancel.cancel();
                                 close = true;
@@ -1839,7 +1953,10 @@ impl eframe::App for BeagleApp {
                                 target_link,
                             } => {
                                 let btn = ui
-                                    .add_enabled(!is_running, egui::Button::new("Install CLI").small())
+                                    .add_enabled(
+                                        !is_running,
+                                        egui::Button::new("Install CLI").small(),
+                                    )
                                     .on_hover_text(format!(
                                         "Install 'beagle' command to {}",
                                         target_link.display()
@@ -1848,10 +1965,8 @@ impl eframe::App for BeagleApp {
                                     let cancel = CancelToken::new();
                                     let (tx, rx) = mpsc::channel();
                                     self.banner_result = None;
-                                    self.status_stage = format!(
-                                        "Installing CLI to {}...",
-                                        target_link.display()
-                                    );
+                                    self.status_stage =
+                                        format!("Installing CLI to {}...", target_link.display());
                                     self.progress_fraction = None;
                                     self.progress_detail.clear();
                                     self.progress_file.clear();
@@ -1873,7 +1988,9 @@ impl eframe::App for BeagleApp {
                             CliInstallStatus::Unavailable => {}
                         }
                         let priv_badge = if is_root() {
-                            RichText::new("ROOT").small().color(Color32::from_rgb(86, 204, 157))
+                            RichText::new("ROOT")
+                                .small()
+                                .color(Color32::from_rgb(86, 204, 157))
                         } else {
                             RichText::new("ELEVATE ON START")
                                 .small()
@@ -1920,7 +2037,10 @@ impl eframe::App for BeagleApp {
                         {
                             run.cancel.cancel();
                         }
-                        if ui.small_button(if self.show_log { "Hide Log" } else { "Log" }).clicked() {
+                        if ui
+                            .small_button(if self.show_log { "Hide Log" } else { "Log" })
+                            .clicked()
+                        {
                             self.show_log = !self.show_log;
                         }
                     });
@@ -2045,7 +2165,9 @@ mod tests {
         let cargs = build_cli_args(&check_job);
         assert_eq!(
             cargs,
-            vec!["--json", "check", "--yes", "--mode", "full", "--passes", "2", "/dev/sdb"]
+            vec![
+                "--json", "check", "--yes", "--mode", "full", "--passes", "2", "/dev/sdb"
+            ]
         );
 
         let dos_job = GuiJob::FreeDos {

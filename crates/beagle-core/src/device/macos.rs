@@ -1,7 +1,7 @@
 use super::macos_iokit;
 use super::{
-    BlockDevice, BusType, DeviceBackend, DeviceEvent, DeviceFilter, DeviceHandle,
-    FileDeviceHandle, is_critical_mount, map_open_error,
+    BlockDevice, BusType, DeviceBackend, DeviceEvent, DeviceFilter, DeviceHandle, FileDeviceHandle,
+    is_critical_mount, map_open_error,
 };
 use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
@@ -166,10 +166,7 @@ impl MacOsBackend {
         mounts
     }
 
-    fn inspect_whole_disk(
-        disk_id: &str,
-        mount_points: Vec<PathBuf>,
-    ) -> Result<BlockDevice> {
+    fn inspect_whole_disk(disk_id: &str, mount_points: Vec<PathBuf>) -> Result<BlockDevice> {
         let device_path = PathBuf::from(format!("/dev/{disk_id}"));
         let raw_path = PathBuf::from(format!("/dev/r{disk_id}"));
         let info = Self::run_diskutil_plist(&["info", "-plist", &device_path.to_string_lossy()])?;
@@ -242,7 +239,9 @@ pub(crate) fn parent_whole_disk(identifier: &str) -> Option<String> {
         return None;
     }
     let rest = &identifier[4..];
-    let digits_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     if digits_end == 0 {
         return None;
     }

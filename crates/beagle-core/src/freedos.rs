@@ -1,5 +1,7 @@
 use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
-use crate::flash::verify::{ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_fat32_files};
+use crate::flash::verify::{
+    ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_fat32_files,
+};
 use crate::partition::fat32::{create_fat_file, ensure_dir_all, format_and_open_fat32};
 use crate::partition::{
     BiosBootTarget, FREEDOS_STUB_KERNEL_BIN, PartitionScheme, create_single_partition,
@@ -76,9 +78,11 @@ pub fn create_freedos_usb(
                 reason: "FreeDOS source path is not a directory".into(),
             });
         }
-        let has_kernel = fs::read_dir(dir)?
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("kernel.sys"));
+        let has_kernel = fs::read_dir(dir)?.flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("kernel.sys")
+        });
         if !has_kernel {
             return Err(BeagleError::InvalidImage {
                 path: dir.clone(),
@@ -102,7 +106,8 @@ pub fn create_freedos_usb(
             device.device_path.display()
         ),
     });
-    let layout = create_single_partition(&mut *handle, PartitionScheme::Mbr, &options.volume_label)?;
+    let layout =
+        create_single_partition(&mut *handle, PartitionScheme::Mbr, &options.volume_label)?;
 
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Formatting,

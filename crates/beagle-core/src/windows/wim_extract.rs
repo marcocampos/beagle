@@ -1,6 +1,7 @@
 use super::wim::{
     RESHDR_DISK_SIZE, RESHDR_FLAG_FREE, RESHDR_FLAG_METADATA, WimHeader, WimLookupEntry,
 };
+use crate::io_util::{le_i32, le_u32, le_u64};
 use crate::{BeagleError, Result};
 use std::io::{Read, Seek, SeekFrom};
 
@@ -75,7 +76,9 @@ pub fn extract_file_from_wim<R: Read + Seek>(
     // 2. Parse Lookup Table
     let table_len = hdr.offset_table.size_in_wim as usize;
     if !table_len.is_multiple_of(RESHDR_DISK_SIZE) {
-        return Err(BeagleError::WimError("corrupt WIM lookup table size".into()));
+        return Err(BeagleError::WimError(
+            "corrupt WIM lookup table size".into(),
+        ));
     }
     let mut table_buf = vec![0u8; table_len];
     source.seek(SeekFrom::Start(hdr.offset_table.offset))?;
@@ -110,7 +113,13 @@ pub fn extract_file_from_wim<R: Read + Seek>(
 
     // 3. Decompress the requested image's metadata resource
     let meta_entry = &metadata_entries[image_index - 1];
-    let meta_bytes = read_wim_resource(source, meta_entry, chunk_size, compression, &solid_containers)?;
+    let meta_bytes = read_wim_resource(
+        source,
+        meta_entry,
+        chunk_size,
+        compression,
+        &solid_containers,
+    )?;
 
     // 4. Walk WIM DIRENTRY tree to find target_path's 20-byte SHA-1 hash
     let components: Vec<String> = target_path
@@ -139,7 +148,13 @@ pub fn extract_file_from_wim<R: Read + Seek>(
             ))
         })?;
 
-    read_wim_resource(source, file_entry, chunk_size, compression, &solid_containers)
+    read_wim_resource(
+        source,
+        file_entry,
+        chunk_size,
+        compression,
+        &solid_containers,
+    )
 }
 
 /// Upper bound for a single WIM/ESD resource decompressed into memory (256 MiB).
@@ -168,18 +183,22 @@ fn read_wim_resource<R: Read + Seek>(
     solid_containers: &[WimLookupEntry],
 ) -> Result<Vec<u8>> {
     // Solid sub-resource inside an ESD/WIM solid container block
-    if (entry.hdr.flags & RESHDR_FLAG_SOLID) != 0 && (entry.hdr.flags & RESHDR_FLAG_COMPRESSED) == 0 {
+    if (entry.hdr.flags & RESHDR_FLAG_SOLID) != 0 && (entry.hdr.flags & RESHDR_FLAG_COMPRESSED) == 0
+    {
         return read_solid_sub_resource(source, entry, solid_containers);
     }
 
-    if entry.hdr.size_in_wim > MAX_WIM_RESOURCE_BYTES || entry.hdr.original_size > MAX_WIM_RESOURCE_BYTES {
+    if entry.hdr.size_in_wim > MAX_WIM_RESOURCE_BYTES
+        || entry.hdr.original_size > MAX_WIM_RESOURCE_BYTES
+    {
         return Err(BeagleError::WimError(format!(
             "WIM resource size exceeds safe in-memory limit (compressed={}, original={}, max={MAX_WIM_RESOURCE_BYTES})",
             entry.hdr.size_in_wim, entry.hdr.original_size
         )));
     }
-    let raw_size = usize::try_from(entry.hdr.size_in_wim)
-        .map_err(|_| BeagleError::WimError("WIM compressed resource size overflows usize".into()))?;
+    let raw_size = usize::try_from(entry.hdr.size_in_wim).map_err(|_| {
+        BeagleError::WimError("WIM compressed resource size overflows usize".into())
+    })?;
     let orig_size = usize::try_from(entry.hdr.original_size)
         .map_err(|_| BeagleError::WimError("WIM original resource size overflows usize".into()))?;
 
@@ -209,16 +228,18 @@ fn read_wim_resource<R: Read + Seek>(
         .checked_mul(offset_entry_size)
         .ok_or_else(|| BeagleError::WimError("WIM chunk table size overflow".into()))?;
     if table_bytes > raw.len() {
-        return Err(BeagleError::WimError("truncated WIM chunk offset table".into()));
+        return Err(BeagleError::WimError(
+            "truncated WIM chunk offset table".into(),
+        ));
     }
 
     let mut chunk_ends = Vec::with_capacity(num_chunks);
     for i in 0..num_chunks.saturating_sub(1) {
         let pos = i * offset_entry_size;
         let end = if offset_entry_size == 4 {
-            u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize
+            le_u32(&raw, pos) as usize
         } else {
-            u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()) as usize
+            le_u64(&raw, pos) as usize
         };
         chunk_ends.push(end);
     }
@@ -316,13 +337,13 @@ fn read_solid_sub_resource<R: Read + Seek>(
     source.seek(SeekFrom::Start(container.hdr.offset))?;
     let mut solid_hdr = [0u8; 16];
     source.read_exact(&mut solid_hdr)?;
-    let solid_uncomp_size = u64::from_le_bytes(solid_hdr[0..8].try_into().unwrap());
-    let solid_chunk_size = u32::from_le_bytes(solid_hdr[8..12].try_into().unwrap()) as usize;
-    let solid_comp = WimCompression::from_solid_type(u32::from_le_bytes(
-        solid_hdr[12..16].try_into().unwrap(),
-    ))?;
+    let solid_uncomp_size = le_u64(&solid_hdr, 0);
+    let solid_chunk_size = le_u32(&solid_hdr, 8) as usize;
+    let solid_comp = WimCompression::from_solid_type(le_u32(&solid_hdr, 12))?;
     if solid_chunk_size == 0 || sub_end > solid_uncomp_size {
-        return Err(BeagleError::WimError("invalid solid WIM block header".into()));
+        return Err(BeagleError::WimError(
+            "invalid solid WIM block header".into(),
+        ));
     }
 
     let num_chunks_u64 = solid_uncomp_size.div_ceil(solid_chunk_size as u64);
@@ -370,8 +391,9 @@ fn read_solid_sub_resource<R: Read + Seek>(
             .ok_or_else(|| BeagleError::WimError("solid WIM chunk offset overflow".into()))?;
     }
 
-    let sub_len_usize = usize::try_from(sub_len)
-        .map_err(|_| BeagleError::WimError("solid WIM sub-resource length overflows usize".into()))?;
+    let sub_len_usize = usize::try_from(sub_len).map_err(|_| {
+        BeagleError::WimError("solid WIM sub-resource length overflows usize".into())
+    })?;
     let mut out = Vec::new();
     out.try_reserve_exact(sub_len_usize).map_err(|_| {
         BeagleError::WimError(format!(
@@ -400,9 +422,8 @@ fn read_solid_sub_resource<R: Read + Seek>(
         decompress_wim_chunk(solid_comp, &chunk_buf, chunk_uncomp_len, &mut decomp_buf)?;
 
         let slice_start = sub_offset.saturating_sub(chunk_uncomp_start) as usize;
-        let slice_end =
-            ((sub_offset + sub_len).min(chunk_uncomp_start + chunk_uncomp_len as u64)
-                - chunk_uncomp_start) as usize;
+        let slice_end = ((sub_offset + sub_len).min(chunk_uncomp_start + chunk_uncomp_len as u64)
+            - chunk_uncomp_start) as usize;
         out.extend_from_slice(&decomp_buf[slice_start..slice_end]);
     }
 
@@ -430,7 +451,8 @@ fn find_hash_in_metadata(meta: &[u8], components: &[String]) -> Option<[u8; 20]>
     if root_off + 102 > meta.len() {
         return None;
     }
-    let root_subdir = u64::from_le_bytes(meta[root_off + 16..root_off + 24].try_into().ok()?) as usize;
+    let root_subdir =
+        u64::from_le_bytes(meta[root_off + 16..root_off + 24].try_into().ok()?) as usize;
     if root_subdir == 0 {
         return None;
     }
@@ -528,7 +550,8 @@ impl<'a> LzxBitReader<'a> {
     fn ensure_bits(&mut self, n: u32) {
         while self.bits_left < n {
             let word = if self.byte_pos + 1 < self.data.len() {
-                let w = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
+                let w =
+                    u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
                 self.byte_pos += 2;
                 w as u64
             } else if self.byte_pos < self.data.len() {
@@ -582,7 +605,9 @@ impl<'a> LzxBitReader<'a> {
         // Now `bits_left` is a multiple of 16; rewind those whole 16-bit words back to `byte_pos`.
         let rewind_bytes = (self.bits_left / 8) as usize;
         if rewind_bytes > self.byte_pos {
-            return Err(BeagleError::WimError("LZX uncompressed alignment underflow".into()));
+            return Err(BeagleError::WimError(
+                "LZX uncompressed alignment underflow".into(),
+            ));
         }
         self.byte_pos -= rewind_bytes;
         self.bit_buf = 0;
@@ -592,7 +617,9 @@ impl<'a> LzxBitReader<'a> {
 
     fn read_raw_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.byte_pos + n > self.data.len() {
-            return Err(BeagleError::WimError("LZX uncompressed block truncated".into()));
+            return Err(BeagleError::WimError(
+                "LZX uncompressed block truncated".into(),
+            ));
         }
         let slice = &self.data[self.byte_pos..self.byte_pos + n];
         self.byte_pos += n;
@@ -693,11 +720,7 @@ fn read_lzx_lengths(bits: &mut LzxBitReader<'_>, lens: &mut [u8]) -> Result<()> 
     Ok(())
 }
 
-fn lzx_decompress_wim_chunk(
-    comp: &[u8],
-    expected_len: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+fn lzx_decompress_wim_chunk(comp: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Result<()> {
     let start_out_len = out.len();
     let target_out_len = start_out_len + expected_len;
 
@@ -733,7 +756,10 @@ fn lzx_decompress_wim_chunk(
                 };
 
                 read_lzx_lengths(&mut bits, &mut main_lens[0..LZX_NUM_CHARS])?;
-                read_lzx_lengths(&mut bits, &mut main_lens[LZX_NUM_CHARS..LZX_MAIN_TREE_ELEMENTS])?;
+                read_lzx_lengths(
+                    &mut bits,
+                    &mut main_lens[LZX_NUM_CHARS..LZX_MAIN_TREE_ELEMENTS],
+                )?;
                 read_lzx_lengths(&mut bits, &mut len_lens)?;
 
                 let main_tree = HuffmanTable::build(&main_lens, 16)?;
@@ -811,9 +837,9 @@ fn lzx_decompress_wim_chunk(
                 // Uncompressed block
                 bits.align_for_uncompressed()?;
                 let r_bytes = bits.read_raw_bytes(12)?;
-                r0 = u32::from_le_bytes(r_bytes[0..4].try_into().unwrap());
-                r1 = u32::from_le_bytes(r_bytes[4..8].try_into().unwrap());
-                r2 = u32::from_le_bytes(r_bytes[8..12].try_into().unwrap());
+                r0 = le_u32(r_bytes, 0);
+                r1 = le_u32(r_bytes, 4);
+                r2 = le_u32(r_bytes, 8);
 
                 let raw_data = bits.read_raw_bytes(block_size)?;
                 out.extend_from_slice(&raw_data[..block_remaining]);
@@ -843,7 +869,7 @@ fn lzx_wim_undo_e8(chunk: &mut [u8]) {
     let mut i = 0usize;
     while i < limit {
         if chunk[i] == 0xE8 {
-            let abs_val = i32::from_le_bytes(chunk[i + 1..i + 5].try_into().unwrap());
+            let abs_val = le_i32(chunk, i + 1);
             let cur_pos = i as i32;
             if abs_val >= -cur_pos && abs_val < FILESIZE {
                 let rel_val = if abs_val >= 0 {
@@ -865,11 +891,7 @@ fn lzx_wim_undo_e8(chunk: &mut [u8]) {
 // ============================================================================
 
 /// Decompresses a single MS-XCA / MS-WIM XPRESS-Huffman chunk into `out`.
-pub fn xpress_decompress_chunk(
-    comp: &[u8],
-    expected_len: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+pub fn xpress_decompress_chunk(comp: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Result<()> {
     if expected_len == 0 {
         return Ok(());
     }
@@ -964,7 +986,7 @@ pub fn xpress_decompress_chunk(
                             "unexpected EOF reading XPRESS u32 match length".into(),
                         ));
                     }
-                    match_len = u32::from_le_bytes(comp[pos..pos + 4].try_into().unwrap()) as usize;
+                    match_len = le_u32(comp, pos) as usize;
                     pos += 4;
                 } else {
                     match_len = v;
@@ -1025,7 +1047,8 @@ const LZMS_DELTA_POWER_REBUILD_FREQ: u32 = 512;
 
 /// Extra bits for each of the 54 LZMS length slots (base starts at 1).
 const LZMS_EXTRA_LENGTH_BITS: [u8; LZMS_NUM_LEN_SYMS] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0..25 (len 1..26)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, // 0..25 (len 1..26)
     1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 30,
 ];
 
@@ -1034,7 +1057,10 @@ fn lzms_build_length_bases() -> [u32; LZMS_NUM_LEN_SYMS] {
     let mut base = 1u32;
     for i in 0..LZMS_NUM_LEN_SYMS {
         bases[i] = base;
-        base = base.saturating_add(1u32.checked_shl(LZMS_EXTRA_LENGTH_BITS[i] as u32).unwrap_or(0));
+        base = base.saturating_add(
+            1u32.checked_shl(LZMS_EXTRA_LENGTH_BITS[i] as u32)
+                .unwrap_or(0),
+        );
     }
     bases
 }
@@ -1095,7 +1121,8 @@ impl Default for LzmsProbEntry {
 impl LzmsProbEntry {
     #[inline]
     fn prob(&self) -> u32 {
-        self.num_recent_zero_bits.clamp(1, (1 << LZMS_PROB_BITS) - 1)
+        self.num_recent_zero_bits
+            .clamp(1, (1 << LZMS_PROB_BITS) - 1)
     }
 
     #[inline]
@@ -1303,14 +1330,17 @@ fn build_length_limited_huffman_lengths(freqs: &[u32], max_len: usize) -> Vec<u8
     }
 
     while heap.len() > 1 {
-        let Reverse((w1, i1)) = heap.pop().unwrap();
-        let Reverse((w2, i2)) = heap.pop().unwrap();
+        let (Some(Reverse((w1, i1))), Some(Reverse((w2, i2)))) = (heap.pop(), heap.pop()) else {
+            break;
+        };
         let parent = n + children.len();
         children.push((i1, i2));
         heap.push(Reverse((w1 + w2, parent)));
     }
 
-    let root = heap.pop().unwrap().0.1;
+    let Some(Reverse((_, root))) = heap.pop() else {
+        return vec![1; n];
+    };
     let mut depths = vec![0usize; n];
     let mut stack = vec![(root, 0usize)];
     while let Some((node, d)) = stack.pop() {
@@ -1381,11 +1411,7 @@ fn build_length_limited_huffman_lengths(freqs: &[u32], max_len: usize) -> Vec<u8
 }
 
 /// Decompresses a single MS-WIM LZMS chunk into `out` (including x86 E8/E9 post-filtering).
-pub fn lzms_decompress_chunk(
-    comp: &[u8],
-    expected_len: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+pub fn lzms_decompress_chunk(comp: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Result<()> {
     if expected_len == 0 {
         return Ok(());
     }
@@ -1575,7 +1601,7 @@ fn lzms_x86_undo_filter(chunk: &mut [u8]) {
         }
 
         if target_off != 0 {
-            let raw = i32::from_le_bytes(chunk[target_off..target_off + 4].try_into().unwrap());
+            let raw = le_i32(chunk, target_off);
             // Only translate addresses within the chunk's virtual address window
             if raw >= 0 && (raw as usize) < chunk.len() {
                 let rel = raw.wrapping_sub(i as i32);
@@ -1612,8 +1638,8 @@ mod tests {
             ref_count: 1,
             hash: [0u8; 20],
         };
-        let err = read_wim_resource(&mut src, &bad_entry, 32768, WimCompression::Lzx, &[])
-            .unwrap_err();
+        let err =
+            read_wim_resource(&mut src, &bad_entry, 32768, WimCompression::Lzx, &[]).unwrap_err();
         assert!(
             err.to_string().contains("exceeds safe in-memory limit"),
             "unexpected error: {err}"
@@ -1653,7 +1679,8 @@ mod tests {
         let mut src = Cursor::new(container_bytes);
         let err = read_solid_sub_resource(&mut src, &sub_entry, &[container]).unwrap_err();
         assert!(
-            err.to_string().contains("chunk count") || err.to_string().contains("exceeds container"),
+            err.to_string().contains("chunk count")
+                || err.to_string().contains("exceeds container"),
             "unexpected error: {err}"
         );
     }

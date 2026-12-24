@@ -17,13 +17,8 @@ pub use mock::{MockBackend, MockDevice};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DeviceEvent {
-    Added {
-        device: BlockDevice,
-    },
-    Removed {
-        id: String,
-        device_path: PathBuf,
-    },
+    Added { device: BlockDevice },
+    Removed { id: String, device_path: PathBuf },
 }
 
 /// Hardware transport bus for a block device.
@@ -176,10 +171,7 @@ impl DeviceSafetyPolicy {
         if let Some(crit) = device.mount_points.iter().find(|p| is_critical_mount(p)) {
             return Err(BeagleError::UnsafeTarget {
                 device: label,
-                reason: format!(
-                    "target backs critical OS mount point '{}'",
-                    crit.display()
-                ),
+                reason: format!("target backs critical OS mount point '{}'", crit.display()),
             });
         }
 
@@ -233,11 +225,7 @@ pub trait DeviceBackend: Send + Sync {
         let target_path = Path::new(trimmed);
 
         all.into_iter()
-            .find(|d| {
-                d.id == trimmed
-                    || d.device_path == target_path
-                    || d.raw_path == target_path
-            })
+            .find(|d| d.id == trimmed || d.device_path == target_path || d.raw_path == target_path)
             .ok_or_else(|| BeagleError::DeviceNotFound {
                 target: target.to_string(),
             })

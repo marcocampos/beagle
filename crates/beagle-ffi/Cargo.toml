@@ -12,3 +12,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 beagle-core = { path = "../beagle-core" }
 serde.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

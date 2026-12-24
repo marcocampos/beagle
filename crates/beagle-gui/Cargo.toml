@@ -20,3 +20,6 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+[lints]
+workspace = true

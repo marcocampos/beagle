@@ -199,7 +199,10 @@ pub fn flash_iso(
         message: format!("Extracting {total_files} files from ISO"),
     });
 
-    for entry in entries.iter().filter(|e| e.kind == ArchiveEntryKind::Directory) {
+    for entry in entries
+        .iter()
+        .filter(|e| e.kind == ArchiveEntryKind::Directory)
+    {
         cancel.check()?;
         ensure_dir_all(&fs, &entry.path)?;
     }
@@ -369,7 +372,10 @@ pub fn flash_iso(
         let mut extracted_efi: Option<(&str, Vec<u8>)> = None;
         let mut last_err: Option<String> = None;
         for &wim_path in &["sources/install.wim", "sources/boot.wim"] {
-            if entries.iter().any(|e| e.path.eq_ignore_ascii_case(wim_path)) {
+            if entries
+                .iter()
+                .any(|e| e.path.eq_ignore_ascii_case(wim_path))
+            {
                 match archive.open_entry_reader(wim_path).and_then(|mut r| {
                     extract_file_from_wim(&mut r, 1, "Windows/Boot/EFI/bootmgfw.efi")
                 }) {
@@ -688,7 +694,10 @@ fn flash_iso_exfat(
         message: format!("Extracting {total_files} files from ISO to exFAT"),
     });
 
-    for entry in entries.iter().filter(|e| e.kind == ArchiveEntryKind::Directory) {
+    for entry in entries
+        .iter()
+        .filter(|e| e.kind == ArchiveEntryKind::Directory)
+    {
         cancel.check()?;
         exfat.ensure_dir_all(&entry.path)?;
     }
@@ -709,7 +718,8 @@ fn flash_iso_exfat(
             files_total: total_files,
         });
 
-        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, archive.open_entry_reader(&entry.path)?);
+        let mut reader =
+            BufReader::with_capacity(4 * 1024 * 1024, archive.open_entry_reader(&entry.path)?);
         let mut file_hasher = options.verify.then(Sha256::new);
 
         let file_written =
@@ -754,8 +764,14 @@ fn flash_iso_exfat(
         .iter()
         .any(|e| e.path.eq_ignore_ascii_case("efi/boot/bootx64.efi"));
     if !has_efi_bootx64 && image.kind == ImageKind::WindowsIso {
-        for &wim_path in &["sources/install.wim", "sources/boot.wim", "sources/install.esd"] {
-            if entries.iter().any(|e| e.path.eq_ignore_ascii_case(wim_path))
+        for &wim_path in &[
+            "sources/install.wim",
+            "sources/boot.wim",
+            "sources/install.esd",
+        ] {
+            if entries
+                .iter()
+                .any(|e| e.path.eq_ignore_ascii_case(wim_path))
                 && let Ok(efi_bytes) = archive.open_entry_reader(wim_path).and_then(|mut r| {
                     extract_file_from_wim(&mut r, 1, "Windows/Boot/EFI/bootmgfw.efi")
                 })
@@ -897,14 +913,27 @@ fn flash_iso_exfat(
             esp_aa64.map_or(0, |b| b.len())
         ),
     });
-    format_and_populate_uefi_esp(&mut *handle, &dual.esp, esp_efi_bytes, esp_aa64, "UEFI_EXFAT")?;
+    format_and_populate_uefi_esp(
+        &mut *handle,
+        &dual.esp,
+        esp_efi_bytes,
+        esp_aa64,
+        "UEFI_EXFAT",
+    )?;
 
     handle.sync_all_data()?;
     drop(handle);
 
     // 6. Optional full read-back SHA-256 verification of every file on exFAT
     let verified = if options.verify {
-        verify_exfat_files(backend, device, &dual.data, &expected_files, progress, cancel)?;
+        verify_exfat_files(
+            backend,
+            device,
+            &dual.data,
+            &expected_files,
+            progress,
+            cancel,
+        )?;
         true
     } else {
         false

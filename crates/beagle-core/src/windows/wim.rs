@@ -1,4 +1,5 @@
 use crate::flash::verify::format_sha256_hex;
+use crate::io_util::{le_u16, le_u32, le_u64};
 use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
@@ -27,11 +28,11 @@ pub struct ResHdrShort {
 
 impl ResHdrShort {
     pub fn parse(buf: &[u8]) -> Self {
-        let size_and_flags = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let size_and_flags = le_u64(buf, 0);
         let flags = (size_and_flags >> 56) as u8;
         let size_in_wim = size_and_flags & 0x00FF_FFFF_FFFF_FFFF;
-        let offset = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let original_size = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let offset = le_u64(buf, 8);
+        let original_size = le_u64(buf, 16);
         Self {
             size_in_wim,
             flags,
@@ -61,8 +62,8 @@ pub struct WimLookupEntry {
 impl WimLookupEntry {
     pub fn parse(buf: &[u8]) -> Self {
         let hdr = ResHdrShort::parse(&buf[0..24]);
-        let part_number = u16::from_le_bytes(buf[24..26].try_into().unwrap());
-        let ref_count = u32::from_le_bytes(buf[26..30].try_into().unwrap());
+        let part_number = le_u16(buf, 24);
+        let ref_count = le_u32(buf, 26);
         let mut hash = [0u8; 20];
         hash.copy_from_slice(&buf[30..50]);
         Self {
@@ -106,7 +107,7 @@ impl WimHeader {
                 "invalid WIM header magic (expected MSWIM)".into(),
             ));
         }
-        let cb_size = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let cb_size = le_u32(buf, 8);
         if cb_size < WIM_HEADER_SIZE {
             return Err(BeagleError::WimError(format!(
                 "unsupported WIM header size: {cb_size}"
@@ -117,17 +118,17 @@ impl WimHeader {
 
         Ok(Self {
             cb_size,
-            version: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-            flags: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
-            compression_size: u32::from_le_bytes(buf[20..24].try_into().unwrap()),
+            version: le_u32(buf, 12),
+            flags: le_u32(buf, 16),
+            compression_size: le_u32(buf, 20),
             guid,
-            part_number: u16::from_le_bytes(buf[40..42].try_into().unwrap()),
-            total_parts: u16::from_le_bytes(buf[42..44].try_into().unwrap()),
-            image_count: u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+            part_number: le_u16(buf, 40),
+            total_parts: le_u16(buf, 42),
+            image_count: le_u32(buf, 44),
             offset_table: ResHdrShort::parse(&buf[48..72]),
             xml_data: ResHdrShort::parse(&buf[72..96]),
             boot_metadata: ResHdrShort::parse(&buf[96..120]),
-            boot_index: u32::from_le_bytes(buf[120..124].try_into().unwrap()),
+            boot_index: le_u32(buf, 120),
             integrity: ResHdrShort::parse(&buf[124..148]),
         })
     }
@@ -425,11 +426,7 @@ where
             } else {
                 ResHdrShort::default()
             },
-            boot_index: if part_num == 1 {
-                src_hdr.boot_index
-            } else {
-                0
-            },
+            boot_index: if part_num == 1 { src_hdr.boot_index } else { 0 },
             integrity: ResHdrShort::default(),
         };
 

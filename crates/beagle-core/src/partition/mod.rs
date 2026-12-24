@@ -15,12 +15,10 @@ use uuid::Uuid;
 
 /// Microsoft Basic Data Partition GUID (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
 /// Recognized by UEFI firmware for removable media booting and natively mounted by Windows/macOS/Linux.
-pub const MICROSOFT_BASIC_DATA_GUID: Uuid =
-    Uuid::from_u128(0xEBD0A0A2_B9E5_4433_87C0_68B6B72699C7);
+pub const MICROSOFT_BASIC_DATA_GUID: Uuid = Uuid::from_u128(0xEBD0A0A2_B9E5_4433_87C0_68B6B72699C7);
 
 /// EFI System Partition GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
-pub const EFI_SYSTEM_PARTITION_GUID: Uuid =
-    Uuid::from_u128(0xC12A7328_F81F_11D2_BA4B_00A0C93EC93B);
+pub const EFI_SYSTEM_PARTITION_GUID: Uuid = Uuid::from_u128(0xC12A7328_F81F_11D2_BA4B_00A0C93EC93B);
 
 /// Embedded pure-Rust x86_64 UEFI read-only exFAT driver + chainloader (`\EFI\BOOT\BOOTX64.EFI`).
 /// Built reproducibly from `uefi-exfat/` via `cargo build --target x86_64-unknown-uefi --release`.
@@ -116,10 +114,17 @@ pub fn create_dual_exfat_uefi_partitions(
     let esp_lbas = (2 * 1024 * 1024) / sector_size; // 2 MiB FAT12/FAT16 ESP
 
     let dual = match scheme {
-        PartitionScheme::Gpt => {
-            write_gpt_dual(handle, total_lbas, sector_size, align_lbas, esp_lbas, partition_name)?
+        PartitionScheme::Gpt => write_gpt_dual(
+            handle,
+            total_lbas,
+            sector_size,
+            align_lbas,
+            esp_lbas,
+            partition_name,
+        )?,
+        PartitionScheme::Mbr => {
+            write_mbr_dual(handle, total_lbas, sector_size, align_lbas, esp_lbas)?
         }
-        PartitionScheme::Mbr => write_mbr_dual(handle, total_lbas, sector_size, align_lbas, esp_lbas)?,
     };
 
     // Wipe the first 1 MiB of Partition 1 and the entire 2 MiB Partition 2 so stale FS headers are cleared.
@@ -382,7 +387,9 @@ pub fn create_single_partition(
     let align_lbas = (1024 * 1024) / sector_size;
 
     let layout = match scheme {
-        PartitionScheme::Gpt => write_gpt(handle, total_lbas, sector_size, align_lbas, partition_name)?,
+        PartitionScheme::Gpt => {
+            write_gpt(handle, total_lbas, sector_size, align_lbas, partition_name)?
+        }
         PartitionScheme::Mbr => write_mbr(handle, total_lbas, sector_size, align_lbas)?,
     };
 

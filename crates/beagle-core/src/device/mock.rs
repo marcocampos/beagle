@@ -1,6 +1,4 @@
-use super::{
-    BlockDevice, BusType, DeviceBackend, DeviceFilter, DeviceHandle, FileDeviceHandle,
-};
+use super::{BlockDevice, BusType, DeviceBackend, DeviceFilter, DeviceHandle, FileDeviceHandle};
 use crate::{BeagleError, Result};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -89,17 +87,23 @@ impl MockBackend {
     }
 
     pub fn unmounted_ids(&self) -> Vec<String> {
-        self.unmounted_ids.lock().unwrap().clone()
+        self.unmounted_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn ejected_ids(&self) -> Vec<String> {
-        self.ejected_ids.lock().unwrap().clone()
+        self.ejected_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn find(&self, id: &str) -> Result<MockDevice> {
         self.devices
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|d| d.info.id == id)
             .cloned()
@@ -111,7 +115,7 @@ impl MockBackend {
 
 impl DeviceBackend for MockBackend {
     fn list_devices(&self, filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
-        let guard = self.devices.lock().unwrap();
+        let guard = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
             .iter()
             .map(|m| m.info.clone())
@@ -120,7 +124,10 @@ impl DeviceBackend for MockBackend {
     }
 
     fn unmount(&self, device: &BlockDevice) -> Result<()> {
-        self.unmounted_ids.lock().unwrap().push(device.id.clone());
+        self.unmounted_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(device.id.clone());
         Ok(())
     }
 
@@ -152,7 +159,10 @@ impl DeviceBackend for MockBackend {
     }
 
     fn eject(&self, device: &BlockDevice) -> Result<()> {
-        self.ejected_ids.lock().unwrap().push(device.id.clone());
+        self.ejected_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(device.id.clone());
         Ok(())
     }
 }

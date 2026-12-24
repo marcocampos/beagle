@@ -269,7 +269,9 @@ impl IsoDownloader {
                 version: "24.04".into(),
                 arch: IsoArch::X86_64,
                 name: "Ubuntu 24.04 LTS Desktop".into(),
-                description: "Latest 24.04.x LTS Desktop ISO (official releases.ubuntu.com + SHA256SUMS)".into(),
+                description:
+                    "Latest 24.04.x LTS Desktop ISO (official releases.ubuntu.com + SHA256SUMS)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -278,7 +280,9 @@ impl IsoDownloader {
                 version: "24.04".into(),
                 arch: IsoArch::X86_64,
                 name: "Ubuntu 24.04 LTS Server".into(),
-                description: "Latest 24.04.x LTS Live Server ISO (official releases.ubuntu.com + SHA256SUMS)".into(),
+                description:
+                    "Latest 24.04.x LTS Live Server ISO (official releases.ubuntu.com + SHA256SUMS)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -287,7 +291,9 @@ impl IsoDownloader {
                 version: "22.04".into(),
                 arch: IsoArch::X86_64,
                 name: "Ubuntu 22.04 LTS Desktop".into(),
-                description: "Latest 22.04.x LTS Desktop ISO (official releases.ubuntu.com + SHA256SUMS)".into(),
+                description:
+                    "Latest 22.04.x LTS Desktop ISO (official releases.ubuntu.com + SHA256SUMS)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -296,7 +302,8 @@ impl IsoDownloader {
                 version: "current".into(),
                 arch: IsoArch::X86_64,
                 name: "Debian Stable Netinst".into(),
-                description: "Current Debian network installer ISO (cdimage.debian.org + SHA256SUMS)".into(),
+                description:
+                    "Current Debian network installer ISO (cdimage.debian.org + SHA256SUMS)".into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -305,7 +312,9 @@ impl IsoDownloader {
                 version: "current".into(),
                 arch: IsoArch::X86_64,
                 name: "Debian Stable Live (XFCE)".into(),
-                description: "Current Debian Live hybrid ISO with XFCE desktop (supports --persist-mib)".into(),
+                description:
+                    "Current Debian Live hybrid ISO with XFCE desktop (supports --persist-mib)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -314,7 +323,9 @@ impl IsoDownloader {
                 version: "current".into(),
                 arch: IsoArch::X86_64,
                 name: "Debian Stable Live (GNOME)".into(),
-                description: "Current Debian Live hybrid ISO with GNOME desktop (supports --persist-mib)".into(),
+                description:
+                    "Current Debian Live hybrid ISO with GNOME desktop (supports --persist-mib)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -332,7 +343,9 @@ impl IsoDownloader {
                 version: "latest".into(),
                 arch: IsoArch::X86_64,
                 name: "Fedora Workstation".into(),
-                description: "Latest official Fedora Workstation Live ISO (fedoraproject.org/releases.json)".into(),
+                description:
+                    "Latest official Fedora Workstation Live ISO (fedoraproject.org/releases.json)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -341,7 +354,9 @@ impl IsoDownloader {
                 version: "latest".into(),
                 arch: IsoArch::X86_64,
                 name: "Fedora KDE Plasma Desktop".into(),
-                description: "Latest official Fedora KDE Plasma Live ISO (fedoraproject.org/releases.json)".into(),
+                description:
+                    "Latest official Fedora KDE Plasma Live ISO (fedoraproject.org/releases.json)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -350,7 +365,8 @@ impl IsoDownloader {
                 version: "latest".into(),
                 arch: IsoArch::X86_64,
                 name: "Fedora Server".into(),
-                description: "Latest official Fedora Server DVD ISO (fedoraproject.org/releases.json)".into(),
+                description:
+                    "Latest official Fedora Server DVD ISO (fedoraproject.org/releases.json)".into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -359,7 +375,9 @@ impl IsoDownloader {
                 version: "latest-stable".into(),
                 arch: IsoArch::X86_64,
                 name: "Alpine Linux Standard".into(),
-                description: "Latest stable Alpine ISO (dl-cdn.alpinelinux.org + latest-releases.yaml)".into(),
+                description:
+                    "Latest stable Alpine ISO (dl-cdn.alpinelinux.org + latest-releases.yaml)"
+                        .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -368,7 +386,8 @@ impl IsoDownloader {
                 version: "latest-stable".into(),
                 arch: IsoArch::X86_64,
                 name: "Alpine Linux Extended".into(),
-                description: "Latest stable Alpine Extended ISO with extra networking/router packages".into(),
+                description:
+                    "Latest stable Alpine Extended ISO with extra networking/router packages".into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -377,7 +396,8 @@ impl IsoDownloader {
                 version: "latest".into(),
                 arch: IsoArch::X86_64,
                 name: "Arch Linux".into(),
-                description: "Latest monthly Arch Linux ISO (official mirror + sha256sums.txt)".into(),
+                description: "Latest monthly Arch Linux ISO (official mirror + sha256sums.txt)"
+                    .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -386,7 +406,8 @@ impl IsoDownloader {
                 version: "1.4".into(),
                 arch: IsoArch::X86_64,
                 name: "FreeDOS 1.4 LiveCD".into(),
-                description: "Official FreeDOS 1.4 LiveCD archive from ibiblio.org (+ verify.txt)".into(),
+                description: "Official FreeDOS 1.4 LiveCD archive from ibiblio.org (+ verify.txt)"
+                    .into(),
                 default_language: None,
             },
             CatalogEntry {
@@ -395,7 +416,9 @@ impl IsoDownloader {
                 version: "latest".into(),
                 arch: IsoArch::X86_64,
                 name: "Windows 11 (Official Microsoft)".into(),
-                description: "Official Windows 11 x64 ISO resolved via Microsoft Software Download API".into(),
+                description:
+                    "Official Windows 11 x64 ISO resolved via Microsoft Software Download API"
+                        .into(),
                 default_language: Some("English (United States)".into()),
             },
             CatalogEntry {
@@ -404,7 +427,9 @@ impl IsoDownloader {
                 version: "22H2".into(),
                 arch: IsoArch::X86_64,
                 name: "Windows 10 (Official Microsoft)".into(),
-                description: "Official Windows 10 x64 ISO resolved via Microsoft Software Download API".into(),
+                description:
+                    "Official Windows 10 x64 ISO resolved via Microsoft Software Download API"
+                        .into(),
                 default_language: Some("English (United States)".into()),
             },
         ]
@@ -499,10 +524,7 @@ impl IsoDownloader {
         progress.on_event(ProgressEvent::StageChanged {
             stage: FlashStage::Downloading,
             message: if resumed_from > 0 {
-                format!(
-                    "Resuming {} from {} bytes",
-                    release.filename, resumed_from
-                )
+                format!("Resuming {} from {} bytes", release.filename, resumed_from)
             } else {
                 format!("Downloading {} from {}", release.filename, release.url)
             },
@@ -710,7 +732,11 @@ impl IsoDownloader {
 
     fn resolve_ubuntu(&self, query: &DownloadQuery) -> Result<ResolvedRelease> {
         let version = query.version.as_deref().unwrap_or("24.04");
-        let variant = query.variant.as_deref().unwrap_or("desktop").to_ascii_lowercase();
+        let variant = query
+            .variant
+            .as_deref()
+            .unwrap_or("desktop")
+            .to_ascii_lowercase();
         let deb_arch = query.arch.debian_arch();
 
         let base_url = if query.arch == IsoArch::Aarch64 {
@@ -761,10 +787,16 @@ impl IsoDownloader {
                 _ => continue,
             }
         }
-        let (filename, sha256, expected_size) = chosen.unwrap_or_else(|| {
-            let (f, h) = candidates.into_iter().next().unwrap();
+        let (filename, sha256, expected_size) = if let Some(found) = chosen {
+            found
+        } else {
+            let (f, h) = candidates.into_iter().next().ok_or_else(|| {
+                BeagleError::DownloadError(format!(
+                    "no Ubuntu {version} {variant} ({deb_arch}) candidate found"
+                ))
+            })?;
             (f, h, None)
-        });
+        };
 
         let detected_ver = filename
             .trim_start_matches("ubuntu-")
@@ -788,7 +820,11 @@ impl IsoDownloader {
     }
 
     fn resolve_debian(&self, query: &DownloadQuery) -> Result<ResolvedRelease> {
-        let variant = query.variant.as_deref().unwrap_or("netinst").to_ascii_lowercase();
+        let variant = query
+            .variant
+            .as_deref()
+            .unwrap_or("netinst")
+            .to_ascii_lowercase();
         let deb_arch = query.arch.debian_arch();
 
         let (base_url, suffix) = match variant.as_str() {
@@ -859,16 +895,31 @@ impl IsoDownloader {
     }
 
     fn resolve_fedora(&self, query: &DownloadQuery) -> Result<ResolvedRelease> {
-        let variant = query.variant.as_deref().unwrap_or("workstation").to_ascii_lowercase();
+        let variant = query
+            .variant
+            .as_deref()
+            .unwrap_or("workstation")
+            .to_ascii_lowercase();
         let meta_url = "https://fedoraproject.org/releases.json";
         let body = self.fetch_text(meta_url)?;
-        parse_fedora_releases_json(&body, &variant, query.version.as_deref(), query.arch, meta_url)
+        parse_fedora_releases_json(
+            &body,
+            &variant,
+            query.version.as_deref(),
+            query.arch,
+            meta_url,
+        )
     }
 
     fn resolve_alpine(&self, query: &DownloadQuery) -> Result<ResolvedRelease> {
-        let variant = query.variant.as_deref().unwrap_or("standard").to_ascii_lowercase();
+        let variant = query
+            .variant
+            .as_deref()
+            .unwrap_or("standard")
+            .to_ascii_lowercase();
         let arch_str = query.arch.as_str();
-        let base_url = format!("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/{arch_str}");
+        let base_url =
+            format!("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/{arch_str}");
         let yaml_url = format!("{base_url}/latest-releases.yaml");
         let body = self.fetch_text(&yaml_url)?;
         parse_alpine_releases_yaml(&body, &variant, query.arch, &base_url, &yaml_url)
@@ -891,14 +942,11 @@ impl IsoDownloader {
             match self.fetch_text(&sums_url) {
                 Ok(body) => {
                     let entries = parse_sha256sums(&body);
-                    if let Some((filename, sha256)) = entries
-                        .into_iter()
-                        .find(|(name, _)| {
-                            name.starts_with("archlinux-")
-                                && name.ends_with("-x86_64.iso")
-                                && !name.contains("bootstrap")
-                        })
-                    {
+                    if let Some((filename, sha256)) = entries.into_iter().find(|(name, _)| {
+                        name.starts_with("archlinux-")
+                            && name.ends_with("-x86_64.iso")
+                            && !name.contains("bootstrap")
+                    }) {
                         let ver = filename
                             .trim_start_matches("archlinux-")
                             .trim_end_matches("-x86_64.iso")
@@ -921,16 +969,26 @@ impl IsoDownloader {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            BeagleError::DownloadError("failed to resolve Arch Linux ISO from official mirrors".into())
+            BeagleError::DownloadError(
+                "failed to resolve Arch Linux ISO from official mirrors".into(),
+            )
         }))
     }
 
     fn resolve_freedos(&self, query: &DownloadQuery) -> Result<ResolvedRelease> {
         let version = query.version.as_deref().unwrap_or("1.4");
-        let variant = query.variant.as_deref().unwrap_or("livecd").to_ascii_lowercase();
+        let variant = query
+            .variant
+            .as_deref()
+            .unwrap_or("livecd")
+            .to_ascii_lowercase();
         let candidates = [
-            format!("https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/{version}"),
-            format!("https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/{version}/official"),
+            format!(
+                "https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/{version}"
+            ),
+            format!(
+                "https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/{version}/official"
+            ),
         ];
 
         let mut last_err = None;
@@ -970,7 +1028,9 @@ impl IsoDownloader {
 
         let (filename, sha256) = entries
             .into_iter()
-            .find(|(name, _)| name.contains(token) && (name.ends_with(".zip") || name.ends_with(".iso")))
+            .find(|(name, _)| {
+                name.contains(token) && (name.ends_with(".zip") || name.ends_with(".iso"))
+            })
             .ok_or_else(|| {
                 BeagleError::DownloadError(format!(
                     "could not find FreeDOS {version} {variant} archive in {verify_url}"
@@ -1074,7 +1134,9 @@ impl IsoDownloader {
             .set("Accept", "application/json")
             .set("Referer", page_url)
             .call()
-            .map_err(|e| windows_api_error(label, page_url, &format!("download link query failed: {e}")))?;
+            .map_err(|e| {
+                windows_api_error(label, page_url, &format!("download link query failed: {e}"))
+            })?;
         let link_body = link_resp
             .into_string()
             .map_err(|e| windows_api_error(label, page_url, &e.to_string()))?;
@@ -1089,8 +1151,8 @@ impl IsoDownloader {
             windows_api_error(label, page_url, err_hint)
         })?;
 
-        let filename = filename_from_url(&iso_url)
-            .unwrap_or_else(|| format!("{}_x64.iso", distro.as_str()));
+        let filename =
+            filename_from_url(&iso_url).unwrap_or_else(|| format!("{}_x64.iso", distro.as_str()));
 
         Ok(ResolvedRelease {
             distro: Some(distro),
@@ -1193,8 +1255,9 @@ pub fn parse_fedora_releases_json(
         size: Option<String>,
     }
 
-    let items: Vec<FedoraItem> = serde_json::from_str(json_text)
-        .map_err(|e| BeagleError::DownloadError(format!("failed parsing Fedora releases.json: {e}")))?;
+    let items: Vec<FedoraItem> = serde_json::from_str(json_text).map_err(|e| {
+        BeagleError::DownloadError(format!("failed parsing Fedora releases.json: {e}"))
+    })?;
 
     let target_arch = arch.as_str();
     let var_lc = variant.to_ascii_lowercase();
@@ -1214,7 +1277,9 @@ pub fn parse_fedora_releases_json(
             let v_lc = it.variant.to_ascii_lowercase();
             let sub_lc = it.subvariant.to_ascii_lowercase();
             match var_lc.as_str() {
-                "workstation" => v_lc == "workstation" && (sub_lc.is_empty() || sub_lc == "workstation"),
+                "workstation" => {
+                    v_lc == "workstation" && (sub_lc.is_empty() || sub_lc == "workstation")
+                }
                 "server" => {
                     v_lc == "server"
                         && (sub_lc == "server" || it.link.contains("-dvd-"))
@@ -1345,7 +1410,11 @@ pub fn parse_alpine_releases_yaml(
 
     Ok(ResolvedRelease {
         distro: Some(DistroId::Alpine),
-        name: format!("Alpine Linux {} ({variant}, {})", found.version, arch.as_str()),
+        name: format!(
+            "Alpine Linux {} ({variant}, {})",
+            found.version,
+            arch.as_str()
+        ),
         variant: variant.to_string(),
         version: found.version,
         arch,
@@ -1395,9 +1464,11 @@ fn find_ms_sku(json: &serde_json::Value, lang_query: &str) -> Option<(String, St
     };
 
     for sku in skus {
-        let id = sku
-            .get("Id")
-            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))?;
+        let id = sku.get("Id").and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })?;
         let lang = sku
             .get("Language")
             .and_then(|v| v.as_str())
@@ -1419,9 +1490,13 @@ fn find_ms_sku(json: &serde_json::Value, lang_query: &str) -> Option<(String, St
 fn find_ms_x64_download_url(json: &serde_json::Value) -> Option<String> {
     let options = json.get("ProductDownloadOptions")?.as_array()?;
     for opt in options {
-        let dl_type = opt.get("DownloadType").and_then(|v| v.as_u64()).unwrap_or(0);
+        let dl_type = opt
+            .get("DownloadType")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let uri = opt.get("Uri").and_then(|v| v.as_str()).unwrap_or_default();
-        if uri.starts_with("https://") && (dl_type == 1 || uri.to_ascii_lowercase().contains("x64")) {
+        if uri.starts_with("https://") && (dl_type == 1 || uri.to_ascii_lowercase().contains("x64"))
+        {
             return Some(uri.to_string());
         }
     }

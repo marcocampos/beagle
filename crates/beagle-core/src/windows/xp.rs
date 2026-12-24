@@ -1,9 +1,9 @@
+use crate::Result;
 use crate::flash::verify::{ExpectedFatFile, ExpectedFileCheck, format_sha256_hex};
 use crate::image::{ArchiveEntry, ArchiveEntryKind, IsoArchive};
 use crate::partition::PartitionLayout;
 use crate::partition::fat32::create_fat_file;
 use crate::progress::CancelToken;
-use crate::Result;
 use fatfs::FileSystem;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, Write};
@@ -39,9 +39,7 @@ pub fn stage_windows_xp_usb_boot<T: Read + Write + Seek>(
     for &(src, dest) in root_copies {
         cancel.check()?;
         let already = entries.iter().any(|e| e.path.eq_ignore_ascii_case(dest));
-        if !already
-            && let Ok(mut reader) = archive.open_entry_reader(src)
-        {
+        if !already && let Ok(mut reader) = archive.open_entry_reader(src) {
             let mut out = create_fat_file(fs, dest)?;
             let (copied, hash) = copy_and_hash(&mut reader, &mut out, &mut buf)?;
             out.flush()?;
@@ -178,7 +176,8 @@ fn is_xp_boot_phase_file(lower_name: &str) -> bool {
             | "ntkrpamp.ex_"
             | "spcmdcon.sys"
             | "winnt.sif"
-    ) || lower_name.starts_with("hal") && (lower_name.ends_with(".dl_") || lower_name.ends_with(".dll"))
+    ) || lower_name.starts_with("hal")
+        && (lower_name.ends_with(".dl_") || lower_name.ends_with(".dll"))
         || lower_name.ends_with(".sy_")
         || lower_name.ends_with(".sys")
         || lower_name.ends_with(".nl_")
@@ -228,11 +227,26 @@ pub fn patch_txtsetup_sif(raw: &[u8]) -> Vec<u8> {
         ("usbstor", "usbstor = usbstor.sys"),
     ];
     const USB_BOOT_DESC_ENTRIES: &[(&str, &str)] = &[
-        ("usbehci", "usbehci = \"Enhanced Host Controller\",files.usbehci,usbehci"),
-        ("usbohci", "usbohci = \"Open Host Controller\",files.usbohci,usbohci"),
-        ("usbuhci", "usbuhci = \"Universal Host Controller\",files.usbuhci,usbuhci"),
-        ("usbhub", "usbhub = \"Generic USB Hub Driver\",files.usbhub,usbhub"),
-        ("usbstor", "usbstor = \"USB Storage Class Driver\",files.usbstor,usbstor"),
+        (
+            "usbehci",
+            "usbehci = \"Enhanced Host Controller\",files.usbehci,usbehci",
+        ),
+        (
+            "usbohci",
+            "usbohci = \"Open Host Controller\",files.usbohci,usbohci",
+        ),
+        (
+            "usbuhci",
+            "usbuhci = \"Universal Host Controller\",files.usbuhci,usbuhci",
+        ),
+        (
+            "usbhub",
+            "usbhub = \"Generic USB Hub Driver\",files.usbhub,usbhub",
+        ),
+        (
+            "usbstor",
+            "usbstor = \"USB Storage Class Driver\",files.usbstor,usbstor",
+        ),
     ];
 
     // TXTSETUP.SIF is single-byte Windows-1252 / Latin-1 text with CRLF line endings.
@@ -287,7 +301,13 @@ pub fn patch_txtsetup_sif(raw: &[u8]) -> Vec<u8> {
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            flush_section(&section, &mut out, &mut wrote_boot_path, &seen_load, &seen_desc);
+            flush_section(
+                &section,
+                &mut out,
+                &mut wrote_boot_path,
+                &seen_load,
+                &seen_desc,
+            );
             section = if trimmed.eq_ignore_ascii_case("[SetupData]") {
                 Section::SetupData
             } else if trimmed.eq_ignore_ascii_case("[BootBusExtenders.Load]") {
@@ -339,7 +359,13 @@ pub fn patch_txtsetup_sif(raw: &[u8]) -> Vec<u8> {
         out.push_str(line);
     }
 
-    flush_section(&section, &mut out, &mut wrote_boot_path, &seen_load, &seen_desc);
+    flush_section(
+        &section,
+        &mut out,
+        &mut wrote_boot_path,
+        &seen_load,
+        &seen_desc,
+    );
 
     out.chars().map(|c| c as u8).collect()
 }

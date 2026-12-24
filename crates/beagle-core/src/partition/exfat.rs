@@ -1,6 +1,7 @@
 use super::PartitionLayout;
 use super::fat32::AlignedPartitionIo;
 use crate::device::DeviceHandle;
+use crate::io_util::{le_u32, le_u64};
 use crate::{BeagleError, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -68,7 +69,8 @@ impl ExFatGeometry {
         let volume_length_sectors = layout.sector_count;
         // Main (12 sectors) + Backup (12 sectors) = 24 sectors; align FAT start to cluster boundary
         let fat_offset_sectors = 24u32.max(sectors_per_cluster);
-        if volume_length_sectors <= (fat_offset_sectors as u64) + (sectors_per_cluster as u64) * 16 {
+        if volume_length_sectors <= (fat_offset_sectors as u64) + (sectors_per_cluster as u64) * 16
+        {
             return Err(BeagleError::FilesystemError(
                 "partition too small for exFAT volume".into(),
             ));
@@ -85,11 +87,14 @@ impl ExFatGeometry {
             fat_length_sectors = fat_bytes.div_ceil(sector_size as u64) as u32;
             let raw_heap = fat_offset_sectors + fat_length_sectors;
             // Align ClusterHeapOffset to cluster boundary for optimal flash alignment
-            cluster_heap_offset_sectors = raw_heap.div_ceil(sectors_per_cluster) * sectors_per_cluster;
+            cluster_heap_offset_sectors =
+                raw_heap.div_ceil(sectors_per_cluster) * sectors_per_cluster;
             let avail_sectors = volume_length_sectors
                 .checked_sub(cluster_heap_offset_sectors as u64)
                 .ok_or_else(|| {
-                    BeagleError::FilesystemError("partition too small for exFAT cluster heap".into())
+                    BeagleError::FilesystemError(
+                        "partition too small for exFAT cluster heap".into(),
+                    )
                 })?;
             let new_clusters = (avail_sectors / sectors_per_cluster as u64) as u32;
             if new_clusters >= cluster_count {
@@ -188,19 +193,30 @@ impl<'a> ExFatBuilder<'a> {
         let bitmap_clusters = bitmap_bytes_len.div_ceil(geom.cluster_size as u64) as u32;
         let upcase_clusters = (upcase_bytes.len() as u64).div_ceil(geom.cluster_size as u64) as u32;
 
-        let mut fat_entries = Vec::with_capacity((bitmap_clusters + upcase_clusters + 1024) as usize);
+        let mut fat_entries =
+            Vec::with_capacity((bitmap_clusters + upcase_clusters + 1024) as usize);
         let mut next_cluster = 2u32;
 
         // Reserve Allocation Bitmap clusters starting at cluster 2
         let bitmap_first_cluster = next_cluster;
-        allocate_chain_in_vec(&mut fat_entries, &mut next_cluster, bitmap_clusters, geom.cluster_count)?;
+        allocate_chain_in_vec(
+            &mut fat_entries,
+            &mut next_cluster,
+            bitmap_clusters,
+            geom.cluster_count,
+        )?;
 
         // Reserve Up-Case Table clusters immediately after bitmap
         let upcase_first_cluster = next_cluster;
-        allocate_chain_in_vec(&mut fat_entries, &mut next_cluster, upcase_clusters, geom.cluster_count)?;
+        allocate_chain_in_vec(
+            &mut fat_entries,
+            &mut next_cluster,
+            upcase_clusters,
+            geom.cluster_count,
+        )?;
 
         let serial_uuid = Uuid::new_v4();
-        let serial = u32::from_le_bytes(serial_uuid.as_bytes()[0..4].try_into().unwrap());
+        let serial = le_u32(serial_uuid.as_bytes(), 0);
 
         Ok(Self {
             io,
@@ -428,12 +444,8 @@ impl<'a> ExFatBuilder<'a> {
         // 5. Write Main Boot Region (sectors 0..12) and Backup Boot Region (sectors 12..24)
         let percent_in_use =
             ((total_allocated as u64 * 100) / self.geom.cluster_count as u64).min(100) as u8;
-        let boot_region = build_exfat_boot_region(
-            &self.geom,
-            root_first_cluster,
-            self.serial,
-            percent_in_use,
-        );
+        let boot_region =
+            build_exfat_boot_region(&self.geom, root_first_cluster, self.serial, percent_in_use);
         self.io.seek(SeekFrom::Start(0))?;
         self.io.write_all(&boot_region)?; // Main boot region (sectors 0..12)
         self.io.write_all(&boot_region)?; // Backup boot region (sectors 12..24)
@@ -492,13 +504,8 @@ impl<'a> ExFatBuilder<'a> {
                     first_cluster,
                     size,
                 } => {
-                    let set = encode_entry_set(
-                        name,
-                        ATTR_ARCHIVE,
-                        *first_cluster,
-                        *size,
-                        &self.upcase,
-                    )?;
+                    let set =
+                        encode_entry_set(name, ATTR_ARCHIVE, *first_cluster, *size, &self.upcase)?;
                     serialized_entries.extend_from_slice(&set);
                 }
             }
@@ -745,10 +752,9 @@ fn split_rel_path(rel_path: &str) -> Result<(Vec<&str>, &str)> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if parts.is_empty() {
-        return Err(BeagleError::FilesystemError("empty exFAT file path".into()));
-    }
-    let (&file_name, parents) = parts.split_last().unwrap();
+    let (&file_name, parents) = parts
+        .split_last()
+        .ok_or_else(|| BeagleError::FilesystemError("empty exFAT file path".into()))?;
     Ok((parents.to_vec(), file_name))
 }
 
@@ -805,11 +811,7 @@ impl<'a> ExFatReader<'a> {
         io.seek(SeekFrom::Start(0))?;
         io.read_exact(&mut boot12)?;
         let expected_csum = exfat_boot_checksum(&boot12[..11 * sector_size as usize]);
-        let stored_csum = u32::from_le_bytes(
-            boot12[11 * sector_size as usize..11 * sector_size as usize + 4]
-                .try_into()
-                .unwrap(),
-        );
+        let stored_csum = le_u32(&boot12, 11 * sector_size as usize);
         if expected_csum != stored_csum {
             return Err(BeagleError::FilesystemError(format!(
                 "exFAT boot checksum mismatch (expected 0x{expected_csum:08x}, got 0x{stored_csum:08x})"
@@ -822,14 +824,14 @@ impl<'a> ExFatReader<'a> {
             sectors_per_cluster,
             spc_shift,
             cluster_size,
-            partition_offset_lba: u64::from_le_bytes(vbr[64..72].try_into().unwrap()),
-            volume_length_sectors: u64::from_le_bytes(vbr[72..80].try_into().unwrap()),
-            fat_offset_sectors: u32::from_le_bytes(vbr[80..84].try_into().unwrap()),
-            fat_length_sectors: u32::from_le_bytes(vbr[84..88].try_into().unwrap()),
-            cluster_heap_offset_sectors: u32::from_le_bytes(vbr[88..92].try_into().unwrap()),
-            cluster_count: u32::from_le_bytes(vbr[92..96].try_into().unwrap()),
+            partition_offset_lba: le_u64(&vbr, 64),
+            volume_length_sectors: le_u64(&vbr, 72),
+            fat_offset_sectors: le_u32(&vbr, 80),
+            fat_length_sectors: le_u32(&vbr, 84),
+            cluster_heap_offset_sectors: le_u32(&vbr, 88),
+            cluster_count: le_u32(&vbr, 92),
         };
-        let root_first_cluster = u32::from_le_bytes(vbr[96..100].try_into().unwrap());
+        let root_first_cluster = le_u32(&vbr, 96);
 
         let heap_byte_off = geom.cluster_heap_offset_sectors as u64 * geom.sector_size as u64;
         io.align_to_data_offset(heap_byte_off)?;
@@ -915,7 +917,12 @@ impl<'a> ExFatReader<'a> {
         Ok(out)
     }
 
-    pub fn list_dir_cluster(&mut self, first_cluster: u32, no_fat_chain: bool, dir_len: Option<u64>) -> Result<Vec<ExFatDirEntryInfo>> {
+    pub fn list_dir_cluster(
+        &mut self,
+        first_cluster: u32,
+        no_fat_chain: bool,
+        dir_len: Option<u64>,
+    ) -> Result<Vec<ExFatDirEntryInfo>> {
         let raw = self.read_chain_all(first_cluster, dir_len, no_fat_chain)?;
         let mut entries = Vec::new();
         let mut i = 0usize;
@@ -936,8 +943,8 @@ impl<'a> ExFatReader<'a> {
                 if stream[0] == ENTRY_TYPE_STREAM_EXT {
                     let flags = stream[1];
                     let name_len = stream[3] as usize;
-                    let first_cl = u32::from_le_bytes(stream[20..24].try_into().unwrap());
-                    let data_len = u64::from_le_bytes(stream[24..32].try_into().unwrap());
+                    let first_cl = le_u32(stream, 20);
+                    let data_len = le_u64(stream, 24);
                     let mut utf16 = Vec::with_capacity(name_len);
                     for s_idx in 1..secondary_count {
                         let ne = &raw[i + (1 + s_idx) * 32..i + (2 + s_idx) * 32];
@@ -976,7 +983,9 @@ impl<'a> ExFatReader<'a> {
             .filter(|s| !s.is_empty())
             .collect();
         if parts.is_empty() {
-            return Err(BeagleError::FilesystemError("empty exFAT lookup path".into()));
+            return Err(BeagleError::FilesystemError(
+                "empty exFAT lookup path".into(),
+            ));
         }
 
         let mut dir_cluster = self.root_first_cluster;
@@ -1114,8 +1123,8 @@ impl<'a> ExFatReader<'a> {
                     label = Some(s);
                 }
             } else if etype == ENTRY_TYPE_ALLOC_BITMAP && (raw[i + 1] & 0x01) == 0 {
-                let cl = u32::from_le_bytes(raw[i + 20..i + 24].try_into().unwrap());
-                let sz = u64::from_le_bytes(raw[i + 24..i + 32].try_into().unwrap());
+                let cl = le_u32(&raw, i + 20);
+                let sz = le_u64(&raw, i + 24);
                 bm_info = Some((cl, sz));
             }
             i += 32;
@@ -1184,14 +1193,14 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
         sectors_per_cluster,
         spc_shift,
         cluster_size,
-        partition_offset_lba: u64::from_le_bytes(vbr[64..72].try_into().unwrap()),
-        volume_length_sectors: u64::from_le_bytes(vbr[72..80].try_into().unwrap()),
-        fat_offset_sectors: u32::from_le_bytes(vbr[80..84].try_into().unwrap()),
-        fat_length_sectors: u32::from_le_bytes(vbr[84..88].try_into().unwrap()),
-        cluster_heap_offset_sectors: u32::from_le_bytes(vbr[88..92].try_into().unwrap()),
-        cluster_count: u32::from_le_bytes(vbr[92..96].try_into().unwrap()),
+        partition_offset_lba: le_u64(&vbr, 64),
+        volume_length_sectors: le_u64(&vbr, 72),
+        fat_offset_sectors: le_u32(&vbr, 80),
+        fat_length_sectors: le_u32(&vbr, 84),
+        cluster_heap_offset_sectors: le_u32(&vbr, 88),
+        cluster_count: le_u32(&vbr, 92),
     };
-    let root_first_cluster = u32::from_le_bytes(vbr[96..100].try_into().unwrap());
+    let root_first_cluster = le_u32(&vbr, 96);
     let heap_byte_off = geom.cluster_heap_offset_sectors as u64 * geom.sector_size as u64;
     io.align_to_data_offset(heap_byte_off)?;
 
@@ -1208,44 +1217,47 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
         io.write_all(&val.to_le_bytes())?;
         Ok(())
     };
-    let read_chain_clusters =
-        |io: &mut AlignedPartitionIo<'_>, first: u32, no_fat: bool, byte_len: Option<u64>| -> Result<Vec<u32>> {
-            if first < 2 {
-                return Ok(Vec::new());
+    let read_chain_clusters = |io: &mut AlignedPartitionIo<'_>,
+                               first: u32,
+                               no_fat: bool,
+                               byte_len: Option<u64>|
+     -> Result<Vec<u32>> {
+        if first < 2 {
+            return Ok(Vec::new());
+        }
+        let max_valid_cluster = geom.cluster_count.saturating_add(2);
+        let max_cls = byte_len
+            .map(|b| b.div_ceil(cluster_size as u64) as usize)
+            .unwrap_or(geom.cluster_count as usize);
+        let mut cls = Vec::new();
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut cur = first;
+        while cls.len() < max_cls {
+            if cur < 2 || cur >= max_valid_cluster {
+                return Err(BeagleError::FilesystemError(format!(
+                    "exFAT cluster index {cur} out of bounds"
+                )));
             }
-            let max_valid_cluster = geom.cluster_count.saturating_add(2);
-            let max_cls = byte_len
-                .map(|b| b.div_ceil(cluster_size as u64) as usize)
-                .unwrap_or(geom.cluster_count as usize);
-            let mut cls = Vec::new();
-            let mut visited: HashSet<u32> = HashSet::new();
-            let mut cur = first;
-            while cls.len() < max_cls {
-                if cur < 2 || cur >= max_valid_cluster {
-                    return Err(BeagleError::FilesystemError(format!(
-                        "exFAT cluster index {cur} out of bounds"
-                    )));
-                }
-                if !visited.insert(cur) {
-                    return Err(BeagleError::FilesystemError(format!(
-                        "corrupt exFAT FAT cluster cycle detected at cluster {cur}"
-                    )));
-                }
-                cls.push(cur);
-                if no_fat {
-                    cur = cur.checked_add(1).ok_or_else(|| {
-                        BeagleError::FilesystemError("exFAT cluster index overflow".into())
-                    })?;
-                } else {
-                    let nxt = read_fat_entry(io, cur)?;
-                    if !(2..0xFFFF_FFF8).contains(&nxt) || nxt >= max_valid_cluster {
-                        break;
-                    }
-                    cur = nxt;
-                }
+            if !visited.insert(cur) {
+                return Err(BeagleError::FilesystemError(format!(
+                    "corrupt exFAT FAT cluster cycle detected at cluster {cur}"
+                )));
             }
-            Ok(cls)
-        };
+            cls.push(cur);
+            if no_fat {
+                cur = cur.checked_add(1).ok_or_else(|| {
+                    BeagleError::FilesystemError("exFAT cluster index overflow".into())
+                })?;
+            } else {
+                let nxt = read_fat_entry(io, cur)?;
+                if !(2..0xFFFF_FFF8).contains(&nxt) || nxt >= max_valid_cluster {
+                    break;
+                }
+                cur = nxt;
+            }
+        }
+        Ok(cls)
+    };
     let read_clusters_bytes = |io: &mut AlignedPartitionIo<'_>, cls: &[u32]| -> Result<Vec<u8>> {
         let mut out = vec![0u8; cls.len() * cluster_size as usize];
         for (idx, &cl) in cls.iter().enumerate() {
@@ -1272,8 +1284,8 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
             break;
         }
         if etype == ENTRY_TYPE_ALLOC_BITMAP && (root_raw[i + 1] & 0x01) == 0 {
-            bm_first_cl = Some(u32::from_le_bytes(root_raw[i + 20..i + 24].try_into().unwrap()));
-            bm_len = u64::from_le_bytes(root_raw[i + 24..i + 32].try_into().unwrap());
+            bm_first_cl = Some(le_u32(&root_raw, i + 20));
+            bm_len = le_u64(&root_raw, i + 24);
             i += 32;
             continue;
         }
@@ -1300,8 +1312,8 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
                     }
                     let name = String::from_utf16_lossy(&utf16);
                     if !want_dir.is_empty() && name.eq_ignore_ascii_case(want_dir) {
-                        let cl = u32::from_le_bytes(s[20..24].try_into().unwrap());
-                        let dlen = u64::from_le_bytes(s[24..32].try_into().unwrap());
+                        let cl = le_u32(s, 20);
+                        let dlen = le_u64(s, 24);
                         let no_fat = (s[1] & 0x02) != 0;
                         target_dir_info = Some((cl, dlen, no_fat, i));
                     }
@@ -1462,7 +1474,8 @@ pub fn exfat_append_file<R: Read, F: FnMut(&[u8]) -> Result<()>>(
             s[1] = 0x01; // FAT chain valid
             s[8..16].copy_from_slice(&new_len.to_le_bytes());
             s[24..32].copy_from_slice(&new_len.to_le_bytes());
-            let csum = exfat_entry_set_checksum(&updated_root[dir_root_off..dir_root_off + set_len]);
+            let csum =
+                exfat_entry_set_checksum(&updated_root[dir_root_off..dir_root_off + set_len]);
             updated_root[dir_root_off + 2..dir_root_off + 4].copy_from_slice(&csum.to_le_bytes());
 
             for (c_idx, &rcl) in root_cls.iter().enumerate() {
@@ -1563,7 +1576,9 @@ mod tests {
         };
 
         let mut writer = ExFatBuilder::create(&mut dev, &layout, "CYCLE_TEST").unwrap();
-        writer.write_file_bytes("hello.txt", b"hello world").unwrap();
+        writer
+            .write_file_bytes("hello.txt", b"hello world")
+            .unwrap();
         writer.finish().unwrap();
 
         // Corrupt the root directory's FAT entry so it points back to itself (a 1-cluster cycle).

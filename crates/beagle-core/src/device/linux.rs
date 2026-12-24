@@ -87,11 +87,7 @@ impl LinuxBackend {
         map
     }
 
-    fn inspect_sys_block(
-        name: &str,
-        entry: &Path,
-        mounts: Vec<PathBuf>,
-    ) -> Result<BlockDevice> {
+    fn inspect_sys_block(name: &str, entry: &Path, mounts: Vec<PathBuf>) -> Result<BlockDevice> {
         let size_sectors: u64 = Self::read_trimmed(&entry.join("size"))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
@@ -118,8 +114,8 @@ impl LinuxBackend {
         let is_virtual = bus_type == BusType::Virtual || Self::is_virtual_name(name);
 
         // USB/SD storage enclosures sometimes report removable=0 (e.g., USB-to-SATA bridges).
-        let is_removable = !is_virtual
-            && (removable_flag || matches!(bus_type, BusType::Usb | BusType::Sd));
+        let is_removable =
+            !is_virtual && (removable_flag || matches!(bus_type, BusType::Usb | BusType::Sd));
 
         let has_critical_mount = mounts.iter().any(|p| is_critical_mount(p));
         let is_system = has_critical_mount
@@ -162,9 +158,8 @@ impl DeviceBackend for LinuxBackend {
         let mounts_map = Self::parse_proc_mounts();
         let mut devices = Vec::new();
 
-        let entries = fs::read_dir("/sys/block").map_err(|e| {
-            BeagleError::PlatformError(format!("failed to read /sys/block: {e}"))
-        })?;
+        let entries = fs::read_dir("/sys/block")
+            .map_err(|e| BeagleError::PlatformError(format!("failed to read /sys/block: {e}")))?;
 
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();

@@ -278,7 +278,9 @@ mod tests {
     #[test]
     fn ffi_version_and_cancel_token_lifecycle() {
         // SAFETY: `beagle_version` returns a static NUL-terminated UTF-8 string.
-        let ver = unsafe { CStr::from_ptr(beagle_version()) }.to_str().unwrap();
+        let ver = unsafe { CStr::from_ptr(beagle_version()) }
+            .to_str()
+            .unwrap();
         assert!(!ver.is_empty());
 
         let tok = beagle_cancel_token_new();

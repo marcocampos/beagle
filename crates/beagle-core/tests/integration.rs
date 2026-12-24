@@ -1,8 +1,6 @@
 use beagle_core::device::MockBackend;
 use beagle_core::image::IsoArchive;
-use beagle_core::partition::bios::{
-    FAT32_VBR_STAGE1, MBR_BOOT_CODE, STAGE2_TARGET_NAME_OFFSET,
-};
+use beagle_core::partition::bios::{FAT32_VBR_STAGE1, MBR_BOOT_CODE, STAGE2_TARGET_NAME_OFFSET};
 use beagle_core::partition::fat32::AlignedPartitionIo;
 use beagle_core::partition::{BiosBootTarget, PartitionLayout, PartitionScheme};
 use beagle_core::windows::{
@@ -73,7 +71,7 @@ fn safety_policy_blocks_system_readonly_virtual_and_critical_mounts() {
     ));
 
     // Critical OS mount `/` rejected even with allow_unsafe_target
-    let mut root_mounted = mock.info.clone();
+    let mut root_mounted = mock.info;
     root_mounted.mount_points.push(PathBuf::from("/"));
     assert!(matches!(
         permissive.validate_target(&root_mounted),
@@ -145,7 +143,7 @@ fn raw_flash_and_verify_uncompressed_and_non_sector_aligned() {
     let written = fs::read(&mock.backing_file).unwrap();
     assert_eq!(&written[..img_bytes.len()], img_bytes.as_slice());
 
-    let seen = stages.lock().unwrap();
+    let seen = stages.lock().unwrap().clone();
     assert!(seen.contains(&FlashStage::Writing));
     assert!(seen.contains(&FlashStage::Verifying));
     assert!(seen.contains(&FlashStage::Completed));
@@ -175,7 +173,8 @@ fn raw_flash_transparent_gzip_xz_and_zstd_decompression() {
     // Zstd
     let zst_path = dir.path().join("os.img.zst");
     {
-        let mut enc = zstd::stream::write::Encoder::new(File::create(&zst_path).unwrap(), 1).unwrap();
+        let mut enc =
+            zstd::stream::write::Encoder::new(File::create(&zst_path).unwrap(), 1).unwrap();
         enc.write_all(&raw).unwrap();
         enc.finish().unwrap();
     }
@@ -472,12 +471,20 @@ fn build_synthetic_windows_udf_iso(
 
     // Root dir (LBN 1 -> LBN 2)
     let root_fids = build_fids(&[("efi", 3, true), ("sources", 7, true)]);
-    put_sec(&mut img, PART_START + 1, &build_fe(4, root_fids.len() as u64, 2));
+    put_sec(
+        &mut img,
+        PART_START + 1,
+        &build_fe(4, root_fids.len() as u64, 2),
+    );
     put_sec(&mut img, PART_START + 2, &root_fids);
 
     // `efi` dir (LBN 3 -> LBN 4)
     let efi_fids = build_fids(&[("boot", 5, true)]);
-    put_sec(&mut img, PART_START + 3, &build_fe(4, efi_fids.len() as u64, 4));
+    put_sec(
+        &mut img,
+        PART_START + 3,
+        &build_fe(4, efi_fids.len() as u64, 4),
+    );
     put_sec(&mut img, PART_START + 4, &efi_fids);
 
     // `efi/boot` dir (LBN 5 -> LBN 6)
@@ -550,7 +557,10 @@ fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
     assert!(info.has_udf);
     assert_eq!(info.kind, ImageKind::WindowsIso);
     assert_eq!(info.volume_label.as_deref(), Some("WIN11_TEST"));
-    assert_eq!(info.install_wim_size, Some(install_wim_payload.len() as u64));
+    assert_eq!(
+        info.install_wim_size,
+        Some(install_wim_payload.len() as u64)
+    );
 
     // Confirm archive reader directly sees all files
     let archive = IsoArchive::open(&iso_path).unwrap();
@@ -575,9 +585,14 @@ fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
         .unwrap();
 
     assert_eq!(report.effective_mode, FlashMode::Iso);
-    assert!(report.verified, "ISO mode should verify all extracted & split files");
+    assert!(
+        report.verified,
+        "ISO mode should verify all extracted & split files"
+    );
     assert_eq!(report.files_extracted, Some(3));
-    let parts = report.wim_parts_created.expect("install.wim should be split");
+    let parts = report
+        .wim_parts_created
+        .expect("install.wim should be split");
     assert!(parts >= 3, "expected >=3 .swm parts, got {parts}");
 
     // 3. Validate GPT Primary & Backup headers directly on the mock USB
@@ -659,7 +674,10 @@ fn windows_udf_iso_detection_gpt_fat32_and_wim_split_end_to_end() {
         // Parse lookup table for this part
         let tbl_start = hdr.offset_table.offset as usize;
         let tbl_end = tbl_start + hdr.offset_table.size_in_wim as usize;
-        for chunk in swm_bytes[tbl_start..tbl_end].as_chunks::<RESHDR_DISK_SIZE>().0 {
+        for chunk in swm_bytes[tbl_start..tbl_end]
+            .as_chunks::<RESHDR_DISK_SIZE>()
+            .0
+        {
             let entry = WimLookupEntry::parse(chunk);
             assert_eq!(entry.part_number, part_idx as u16);
             let res_start = entry.hdr.offset as usize;
@@ -808,7 +826,13 @@ fn iso9660_standard_iso_and_mbr_fat32_extraction() {
     };
 
     let report = engine
-        .flash(&iso_path, "usb_mbr", &opts, &NoopProgress, &CancelToken::new())
+        .flash(
+            &iso_path,
+            "usb_mbr",
+            &opts,
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     assert_eq!(report.effective_mode, FlashMode::Iso);
     assert_eq!(report.files_extracted, Some(1));
@@ -833,7 +857,11 @@ fn iso9660_standard_iso_and_mbr_fat32_extraction() {
         mbr_disk_signature: None,
     };
     let mut handle = backend.open_rw(&mock.info).unwrap();
-    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fat = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let mut out = Vec::new();
     fat.root_dir()
         .open_file("HELLO.TXT")
@@ -867,8 +895,8 @@ fn large_240gib_sparse_device_gpt_and_fat32_format_succeeds() {
 
 #[test]
 fn legacy_bios_bootmgr_mbr_vbr_and_backup_sectors_verified() {
-    use beagle_core::partition::{create_single_partition, install_fat32_bios_vbr};
     use beagle_core::partition::fat32::{create_fat_file, format_and_open_fat32};
+    use beagle_core::partition::{create_single_partition, install_fat32_bios_vbr};
 
     let dir = TempDir::new().unwrap();
     let usb_path = dir.path().join("bios_usb.bin");
@@ -877,7 +905,8 @@ fn legacy_bios_bootmgr_mbr_vbr_and_backup_sectors_verified() {
 
     let layout = {
         let mut handle = backend.open_rw(&mock.info).unwrap();
-        let layout = create_single_partition(&mut *handle, PartitionScheme::Mbr, "WIN7_BIOS").unwrap();
+        let layout =
+            create_single_partition(&mut *handle, PartitionScheme::Mbr, "WIN7_BIOS").unwrap();
         let fs = format_and_open_fat32(&mut *handle, &layout, "WIN7_BIOS").unwrap();
         let mut f = create_fat_file(&fs, "bootmgr").unwrap();
         f.write_all(b"FAKE_BOOTMGR_PAYLOAD").unwrap();
@@ -901,7 +930,8 @@ fn legacy_bios_bootmgr_mbr_vbr_and_backup_sectors_verified() {
     // 2. Verify FAT32 VBR (sector 0), Stage-2 (sector 2), and backup copies (sectors 6 & 8)
     let read_part_sec = |f: &mut File, rel_sec: u64| -> [u8; 512] {
         let mut buf = [0u8; 512];
-        f.seek(SeekFrom::Start(layout.byte_offset + rel_sec * 512)).unwrap();
+        f.seek(SeekFrom::Start(layout.byte_offset + rel_sec * 512))
+            .unwrap();
         f.read_exact(&mut buf).unwrap();
         buf
     };
@@ -935,7 +965,11 @@ fn legacy_bios_bootmgr_mbr_vbr_and_backup_sectors_verified() {
 
     // 3. Ensure FAT32 filesystem remains 100% readable after VBR installation
     let mut handle = backend.open_rw(&mock.info).unwrap();
-    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fat = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let mut bootmgr = Vec::new();
     fat.root_dir()
         .open_file("bootmgr")
@@ -975,16 +1009,17 @@ fn windows_xp_iso_auto_detects_bios_mbr_ntldr_and_stages_root_files() {
     term[1..6].copy_from_slice(b"CD001");
     term[6] = 1;
 
-    let write_iso_rec = |buf: &mut [u8], off: usize, lba: u32, len: u32, flags: u8, name: &[u8]| -> usize {
-        let rec_len = (33 + name.len() + 1) & !1;
-        buf[off] = rec_len as u8;
-        buf[off + 2..off + 6].copy_from_slice(&lba.to_le_bytes());
-        buf[off + 10..off + 14].copy_from_slice(&len.to_le_bytes());
-        buf[off + 25] = flags;
-        buf[off + 32] = name.len() as u8;
-        buf[off + 33..off + 33 + name.len()].copy_from_slice(name);
-        off + rec_len
-    };
+    let write_iso_rec =
+        |buf: &mut [u8], off: usize, lba: u32, len: u32, flags: u8, name: &[u8]| -> usize {
+            let rec_len = (33 + name.len() + 1) & !1;
+            buf[off] = rec_len as u8;
+            buf[off + 2..off + 6].copy_from_slice(&lba.to_le_bytes());
+            buf[off + 10..off + 14].copy_from_slice(&len.to_le_bytes());
+            buf[off + 25] = flags;
+            buf[off + 32] = name.len() as u8;
+            buf[off + 33..off + 33 + name.len()].copy_from_slice(name);
+            off + rec_len
+        };
 
     // Sector 18: Root directory containing I386 (at sector 19)
     let root_dir = &mut iso[18 * SEC..19 * SEC];
@@ -996,9 +1031,30 @@ fn windows_xp_iso_auto_detects_bios_mbr_ntldr_and_stages_root_files() {
     let i386_dir = &mut iso[19 * SEC..20 * SEC];
     let mut p = write_iso_rec(i386_dir, 0, 19, SEC as u32, 0x02, &[0x00]);
     p = write_iso_rec(i386_dir, p, 18, SEC as u32, 0x02, &[0x01]);
-    p = write_iso_rec(i386_dir, p, 20, setupldr.len() as u32, 0x00, b"SETUPLDR.BIN;1");
-    p = write_iso_rec(i386_dir, p, 21, ntdetect.len() as u32, 0x00, b"NTDETECT.COM;1");
-    write_iso_rec(i386_dir, p, 22, txtsetup.len() as u32, 0x00, b"TXTSETUP.SIF;1");
+    p = write_iso_rec(
+        i386_dir,
+        p,
+        20,
+        setupldr.len() as u32,
+        0x00,
+        b"SETUPLDR.BIN;1",
+    );
+    p = write_iso_rec(
+        i386_dir,
+        p,
+        21,
+        ntdetect.len() as u32,
+        0x00,
+        b"NTDETECT.COM;1",
+    );
+    write_iso_rec(
+        i386_dir,
+        p,
+        22,
+        txtsetup.len() as u32,
+        0x00,
+        b"TXTSETUP.SIF;1",
+    );
 
     iso[20 * SEC..20 * SEC + setupldr.len()].copy_from_slice(setupldr);
     iso[21 * SEC..21 * SEC + ntdetect.len()].copy_from_slice(ntdetect);
@@ -1061,19 +1117,32 @@ fn windows_xp_iso_auto_detects_bios_mbr_ntldr_and_stages_root_files() {
         mbr_disk_signature: None,
     };
     let mut handle = backend.open_rw(&mock.info).unwrap();
-    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fat = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let root = fat.root_dir();
 
     let mut got_ntldr = Vec::new();
-    root.open_file("NTLDR").unwrap().read_to_end(&mut got_ntldr).unwrap();
+    root.open_file("NTLDR")
+        .unwrap()
+        .read_to_end(&mut got_ntldr)
+        .unwrap();
     assert_eq!(got_ntldr, setupldr);
 
     let mut got_ntdetect = Vec::new();
-    root.open_file("NTDETECT.COM").unwrap().read_to_end(&mut got_ntdetect).unwrap();
+    root.open_file("NTDETECT.COM")
+        .unwrap()
+        .read_to_end(&mut got_ntdetect)
+        .unwrap();
     assert_eq!(got_ntdetect, ntdetect);
 
     let mut got_txtsetup = Vec::new();
-    root.open_file("TXTSETUP.SIF").unwrap().read_to_end(&mut got_txtsetup).unwrap();
+    root.open_file("TXTSETUP.SIF")
+        .unwrap()
+        .read_to_end(&mut got_txtsetup)
+        .unwrap();
     let txt_str = String::from_utf8_lossy(&got_txtsetup);
     assert!(txt_str.contains("BootPath = \\$WIN_NT$.~BT\\"));
     assert!(txt_str.contains("SetupSourcePath = \"\\\""));
@@ -1180,7 +1249,13 @@ fn windows_unattend_xml_generation_validation_and_iso_verification() {
         ..FlashOptions::default()
     };
     let report = engine
-        .flash(&iso_path, "usb_unatt", &opts, &NoopProgress, &CancelToken::new())
+        .flash(
+            &iso_path,
+            "usb_unatt",
+            &opts,
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     assert!(report.verified);
 
@@ -1198,7 +1273,11 @@ fn windows_unattend_xml_generation_validation_and_iso_verification() {
         mbr_disk_signature: None,
     };
     let mut handle = backend.open_rw(&mock.info).unwrap();
-    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fat = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let mut written_xml = String::new();
     fat.root_dir()
         .open_file("autounattend.xml")
@@ -1222,7 +1301,8 @@ fn verify_fat32_files_detects_corrupted_file_byte() {
     let payload = b"TRUSTED_PAYLOAD_DATA_12345";
     let layout = {
         let mut handle = backend.open_rw(&mock.info).unwrap();
-        let layout = create_single_partition(&mut *handle, PartitionScheme::Gpt, "VERIFY_TEST").unwrap();
+        let layout =
+            create_single_partition(&mut *handle, PartitionScheme::Gpt, "VERIFY_TEST").unwrap();
         let fs = format_and_open_fat32(&mut *handle, &layout, "VERIFY_TEST").unwrap();
         let mut f = create_fat_file(&fs, "test.bin").unwrap();
         f.write_all(payload).unwrap();
@@ -1236,7 +1316,11 @@ fn verify_fat32_files_detects_corrupted_file_byte() {
     // Corrupt `test.bin` directly on the FAT32 volume
     {
         let mut handle = backend.open_rw(&mock.info).unwrap();
-        let fs = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+        let fs = FileSystem::new(
+            AlignedPartitionIo::new(&mut *handle, &layout),
+            FsOptions::new(),
+        )
+        .unwrap();
         let mut f = fs.root_dir().open_file("test.bin").unwrap();
         f.write_all(b"X").unwrap();
         f.flush().unwrap();
@@ -1482,7 +1566,13 @@ fn exfat_dual_partition_flash_verify_and_corruption_detection() {
     opts.windows_unattend = beagle_core::WindowsUnattendOptions::recommended_bypasses();
 
     let report = FlashEngine::new(&backend)
-        .flash(&iso_path, "usb_exfat", &opts, &NoopProgress, &CancelToken::new())
+        .flash(
+            &iso_path,
+            "usb_exfat",
+            &opts,
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     assert!(report.verified);
     assert_eq!(report.filesystem, Some(IsoFilesystem::Exfat));
@@ -1525,17 +1615,31 @@ fn exfat_dual_partition_flash_verify_and_corruption_detection() {
     {
         let mut handle = backend.open_ro(&mock.info).unwrap();
         let mut exfat = ExFatReader::open(&mut *handle, &data_layout).unwrap();
-        assert_eq!(exfat.read_file_to_vec("efi/boot/bootx64.efi").unwrap(), efi_payload);
-        assert_eq!(exfat.read_file_to_vec("sources/boot.wim").unwrap(), boot_wim);
-        assert_eq!(exfat.read_file_to_vec("sources/install.wim").unwrap(), install_wim);
-        let unattend = String::from_utf8(exfat.read_file_to_vec("autounattend.xml").unwrap()).unwrap();
+        assert_eq!(
+            exfat.read_file_to_vec("efi/boot/bootx64.efi").unwrap(),
+            efi_payload
+        );
+        assert_eq!(
+            exfat.read_file_to_vec("sources/boot.wim").unwrap(),
+            boot_wim
+        );
+        assert_eq!(
+            exfat.read_file_to_vec("sources/install.wim").unwrap(),
+            install_wim
+        );
+        let unattend =
+            String::from_utf8(exfat.read_file_to_vec("autounattend.xml").unwrap()).unwrap();
         assert!(unattend.contains("BypassTPMCheck"));
     }
 
     // 2. Verify trailing 2 MiB FAT12 ESP contains our embedded pure-Rust UEFI exFAT chainloader
     {
         let mut handle = backend.open_ro(&mock.info).unwrap();
-        let esp_fs = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &esp_layout), FsOptions::new()).unwrap();
+        let esp_fs = FileSystem::new(
+            AlignedPartitionIo::new(&mut *handle, &esp_layout),
+            FsOptions::new(),
+        )
+        .unwrap();
         let mut got_efi = Vec::new();
         esp_fs
             .root_dir()
@@ -1635,27 +1739,32 @@ fn disk_check_detects_counterfeit_wrap_around_and_silent_drop_and_bit_flip() {
 
     impl Read for FaultyHandle {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let mem = self.mem.lock().unwrap();
             let avail = self.reported_size.saturating_sub(self.pos) as usize;
             let n = buf.len().min(avail);
-            match &*self.fault {
-                FaultModel::WrapAround { real_size } => {
-                    for (i, slot) in buf[..n].iter_mut().enumerate() {
-                        let idx = (self.pos as usize + i) % *real_size;
-                        *slot = mem[idx];
+            {
+                let mem = self.mem.lock().unwrap();
+                match &*self.fault {
+                    FaultModel::WrapAround { real_size } => {
+                        for (i, slot) in buf[..n].iter_mut().enumerate() {
+                            let idx = (self.pos as usize + i) % *real_size;
+                            *slot = mem[idx];
+                        }
                     }
-                }
-                FaultModel::SilentDrop { real_size } => {
-                    for (i, slot) in buf[..n].iter_mut().enumerate() {
-                        let off = self.pos as usize + i;
-                        *slot = if off < *real_size { mem[off] } else { 0 };
+                    FaultModel::SilentDrop { real_size } => {
+                        for (i, slot) in buf[..n].iter_mut().enumerate() {
+                            let off = self.pos as usize + i;
+                            *slot = if off < *real_size { mem[off] } else { 0 };
+                        }
                     }
-                }
-                FaultModel::SingleBitFlip { corrupt_byte_offset } => {
-                    let start = self.pos as usize;
-                    buf[..n].copy_from_slice(&mem[start..start + n]);
-                    if *corrupt_byte_offset >= start && *corrupt_byte_offset < start + n {
-                        buf[*corrupt_byte_offset - start] ^= 0x01;
+                    FaultModel::SingleBitFlip {
+                        corrupt_byte_offset,
+                    } => {
+                        let start = self.pos as usize;
+                        buf[..n].copy_from_slice(&mem[start..start + n]);
+                        drop(mem);
+                        if *corrupt_byte_offset >= start && *corrupt_byte_offset < start + n {
+                            buf[*corrupt_byte_offset - start] ^= 0x01;
+                        }
                     }
                 }
             }
@@ -1666,27 +1775,29 @@ fn disk_check_detects_counterfeit_wrap_around_and_silent_drop_and_bit_flip() {
 
     impl Write for FaultyHandle {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let mut mem = self.mem.lock().unwrap();
             let avail = self.reported_size.saturating_sub(self.pos) as usize;
             let n = buf.len().min(avail);
-            match &*self.fault {
-                FaultModel::WrapAround { real_size } => {
-                    for (i, &b) in buf[..n].iter().enumerate() {
-                        let idx = (self.pos as usize + i) % *real_size;
-                        mem[idx] = b;
-                    }
-                }
-                FaultModel::SilentDrop { real_size } => {
-                    for (i, &b) in buf[..n].iter().enumerate() {
-                        let off = self.pos as usize + i;
-                        if off < *real_size {
-                            mem[off] = b;
+            {
+                let mut mem = self.mem.lock().unwrap();
+                match &*self.fault {
+                    FaultModel::WrapAround { real_size } => {
+                        for (i, &b) in buf[..n].iter().enumerate() {
+                            let idx = (self.pos as usize + i) % *real_size;
+                            mem[idx] = b;
                         }
                     }
-                }
-                FaultModel::SingleBitFlip { .. } => {
-                    let start = self.pos as usize;
-                    mem[start..start + n].copy_from_slice(&buf[..n]);
+                    FaultModel::SilentDrop { real_size } => {
+                        for (i, &b) in buf[..n].iter().enumerate() {
+                            let off = self.pos as usize + i;
+                            if off < *real_size {
+                                mem[off] = b;
+                            }
+                        }
+                    }
+                    FaultModel::SingleBitFlip { .. } => {
+                        let start = self.pos as usize;
+                        mem[start..start + n].copy_from_slice(&buf[..n]);
+                    }
                 }
             }
             self.pos += n as u64;
@@ -1791,10 +1902,12 @@ fn disk_check_detects_counterfeit_wrap_around_and_silent_drop_and_bit_flip() {
     assert!(!wrap_rep.passed);
     assert!(wrap_rep.fake_capacity_detected);
     assert!(wrap_rep.wrap_around_detected);
-    assert!(wrap_rep
-        .bad_blocks
-        .iter()
-        .any(|b| matches!(b.kind, BadBlockKind::WrapAround { .. })));
+    assert!(
+        wrap_rep
+            .bad_blocks
+            .iter()
+            .any(|b| matches!(b.kind, BadBlockKind::WrapAround { .. }))
+    );
 
     // 2. Silent-drop fake drive: reports 32 MiB, drops writes past 4 MiB
     let drop_backend = FaultyBackend {
@@ -1844,7 +1957,9 @@ fn disk_check_detects_counterfeit_wrap_around_and_silent_drop_and_bit_flip() {
 
 #[test]
 fn ext4_formatter_and_hybrid_persistence_partition_mbr_and_gpt() {
-    use beagle_core::partition::ext4::{LINUX_FILESYSTEM_DATA_GUID, append_linux_persistence_partition};
+    use beagle_core::partition::ext4::{
+        LINUX_FILESYSTEM_DATA_GUID, append_linux_persistence_partition,
+    };
 
     let dir = TempDir::new().unwrap();
 
@@ -1868,7 +1983,7 @@ fn ext4_formatter_and_hybrid_persistence_partition_mbr_and_gpt() {
 
     let usb_path = dir.path().join("usb_persist_mbr.bin");
     let mock = MockDevice::create("usb_pmbr", &usb_path, 48 * 1024 * 1024).unwrap();
-    let backend = MockBackend::new(vec![mock.clone()]);
+    let backend = MockBackend::new(vec![mock]);
 
     let opts = FlashOptions {
         mode: FlashMode::Auto,
@@ -1877,7 +1992,13 @@ fn ext4_formatter_and_hybrid_persistence_partition_mbr_and_gpt() {
         ..FlashOptions::default()
     };
     let report = FlashEngine::new(&backend)
-        .flash(&mbr_iso_path, "usb_pmbr", &opts, &NoopProgress, &CancelToken::new())
+        .flash(
+            &mbr_iso_path,
+            "usb_pmbr",
+            &opts,
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     assert!(report.verified);
     assert_eq!(report.persistence_bytes, Some(24 * 1024 * 1024));
@@ -1966,7 +2087,8 @@ fn syslinux_cfg_parser_and_non_hybrid_linux_bios_staging() {
     let iso_path = dir.path().join("nonhybrid_linux.iso");
     let fake_vmlinuz = b"FAKE_LINUX_BZIMAGE_PAYLOAD_DATA";
     let fake_initrd = b"FAKE_INITRD_CPIO_GZ_PAYLOAD";
-    let iso_cfg = b"DEFAULT linux\nLABEL linux\n  KERNEL /vmlinuz\n  APPEND initrd=/initrd.gz quiet\n";
+    let iso_cfg =
+        b"DEFAULT linux\nLABEL linux\n  KERNEL /vmlinuz\n  APPEND initrd=/initrd.gz quiet\n";
 
     // Build minimal ISO9660 with root vmlinuz, initrd.gz, and syslinux.cfg (no hybrid MBR)
     let iso_bytes = build_synthetic_iso9660_files(
@@ -2029,7 +2151,11 @@ fn syslinux_cfg_parser_and_non_hybrid_linux_bios_staging() {
         mbr_disk_signature: None,
     };
     let mut handle = backend.open_ro(&mock.info).unwrap();
-    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fat = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let mut got_loader = Vec::new();
     fat.root_dir()
         .open_file("BGLINUX.SYS")
@@ -2060,8 +2186,14 @@ fn freedos_usb_creation_builtin_shell_and_extra_files() {
         verify: true,
         ..Default::default()
     };
-    let report = create_freedos_usb(&backend, "usb_dos", &opts, &NoopProgress, &CancelToken::new())
-        .unwrap();
+    let report = create_freedos_usb(
+        &backend,
+        "usb_dos",
+        &opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap();
     assert!(report.verified);
     assert!(report.used_builtin_shell);
     assert_eq!(report.files_written, 3); // KERNEL.SYS, README.TXT, FLASHBIOS.ROM
@@ -2097,7 +2229,11 @@ fn freedos_usb_creation_builtin_shell_and_extra_files() {
         mbr_disk_signature: None,
     };
     let mut handle = backend.open_ro(&mock.info).unwrap();
-    let fat = FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fat = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let mut got_kern = Vec::new();
     fat.root_dir()
         .open_file("KERNEL.SYS")
@@ -2146,7 +2282,13 @@ fn build_synthetic_iso9660_files(volume_label: &str, files: &[(&str, &[u8])]) ->
         let lba = next_lba;
         let secs = data.len().max(1).div_ceil(SEC) as u32;
         next_lba += secs;
-        push_dir_rec(&mut root_dir, iso_name.as_bytes(), lba, data.len() as u32, 0x00);
+        push_dir_rec(
+            &mut root_dir,
+            iso_name.as_bytes(),
+            lba,
+            data.len() as u32,
+            0x00,
+        );
         placed.push((lba, data));
     }
 
@@ -2424,7 +2566,7 @@ fn iso_downloader_streams_resumes_verifies_and_rejects_corrupt_http() {
     assert_eq!(fs::read(&rep_resume.output_path).unwrap(), payload);
 
     // 4. Corrupt / mismatched SHA-256 fails and does not create final output file
-    let mut bad_release = base_release.clone();
+    let mut bad_release = base_release;
     bad_release.filename = "corrupt-os.iso".into();
     bad_release.sha256 =
         Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into());
@@ -2478,7 +2620,11 @@ fn wim_edition_parser_autounattend_index_and_driver_injection() {
 
     let drv_dir = dir.path().join("nvme_vmd");
     fs::create_dir_all(drv_dir.join("x64")).unwrap();
-    fs::write(drv_dir.join("iaStorVD.inf"), b"[Version]\r\nClass=SCSIAdapter\r\n").unwrap();
+    fs::write(
+        drv_dir.join("iaStorVD.inf"),
+        b"[Version]\r\nClass=SCSIAdapter\r\n",
+    )
+    .unwrap();
     fs::write(drv_dir.join("x64/iaStorVD.sys"), b"FAKE_SYS_DRIVER_BYTES").unwrap();
 
     let usb_path = dir.path().join("usb_win_drv.bin");
@@ -2496,7 +2642,13 @@ fn wim_edition_parser_autounattend_index_and_driver_injection() {
     };
 
     let rep = FlashEngine::new(&backend)
-        .flash(&iso_path, "usb_drv", &opts, &NoopProgress, &CancelToken::new())
+        .flash(
+            &iso_path,
+            "usb_drv",
+            &opts,
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     assert!(rep.verified);
 
@@ -2533,21 +2685,29 @@ fn wim_edition_parser_autounattend_index_and_driver_injection() {
         let mut h = backend.open_ro(&mock.info).unwrap();
         let mut exfat = ExFatReader::open(&mut *h, &data_layout).unwrap();
         assert_eq!(
-            exfat.read_file_to_vec("$WinPEDriver$/nvme_vmd/iaStorVD.inf").unwrap(),
+            exfat
+                .read_file_to_vec("$WinPEDriver$/nvme_vmd/iaStorVD.inf")
+                .unwrap(),
             b"[Version]\r\nClass=SCSIAdapter\r\n"
         );
         assert_eq!(
-            exfat.read_file_to_vec("$WinPEDriver$/nvme_vmd/x64/iaStorVD.sys").unwrap(),
+            exfat
+                .read_file_to_vec("$WinPEDriver$/nvme_vmd/x64/iaStorVD.sys")
+                .unwrap(),
             b"FAKE_SYS_DRIVER_BYTES"
         );
-        let xml_on_usb = String::from_utf8(exfat.read_file_to_vec("autounattend.xml").unwrap()).unwrap();
+        let xml_on_usb =
+            String::from_utf8(exfat.read_file_to_vec("autounattend.xml").unwrap()).unwrap();
         assert!(xml_on_usb.contains("<Value>6</Value>"));
     }
 
     {
         let mut h = backend.open_ro(&mock.info).unwrap();
-        let esp_fs =
-            FileSystem::new(AlignedPartitionIo::new(&mut *h, &esp_layout), FsOptions::new()).unwrap();
+        let esp_fs = FileSystem::new(
+            AlignedPartitionIo::new(&mut *h, &esp_layout),
+            FsOptions::new(),
+        )
+        .unwrap();
         let mut got_x64 = Vec::new();
         esp_fs
             .root_dir()
@@ -2580,8 +2740,12 @@ fn multiboot_usb_init_list_and_in_place_iso_append() {
     let dir = TempDir::new().unwrap();
     let iso1_path = dir.path().join("first-os.iso");
     let iso2_path = dir.path().join("second-os.iso");
-    let iso1_data: Vec<u8> = (0..(180 * 1024)).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
-    let iso2_data: Vec<u8> = (0..(260 * 1024)).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+    let iso1_data: Vec<u8> = (0..(180 * 1024))
+        .map(|i| ((i * 13 + 3) & 0xFF) as u8)
+        .collect();
+    let iso2_data: Vec<u8> = (0..(260 * 1024))
+        .map(|i| ((i * 29 + 11) & 0xFF) as u8)
+        .collect();
     fs::write(&iso1_path, &iso1_data).unwrap();
     fs::write(&iso2_path, &iso2_data).unwrap();
 
@@ -2592,12 +2756,19 @@ fn multiboot_usb_init_list_and_in_place_iso_append() {
     // 1. Initialize Multi-Boot USB with first-os.iso
     let init_opts = MultiBootInitOptions {
         volume_label: "BEAGLE_MB".into(),
-        initial_isos: vec![iso1_path.clone()],
+        initial_isos: vec![iso1_path],
         verify: true,
         eject: false,
         safety: DeviceSafetyPolicy::strict(),
     };
-    let init_rep = init_multiboot_usb(&backend, "usb_mb", &init_opts, &NoopProgress, &CancelToken::new()).unwrap();
+    let init_rep = init_multiboot_usb(
+        &backend,
+        "usb_mb",
+        &init_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap();
     assert!(init_rep.verified);
     assert_eq!(init_rep.isos_written.len(), 1);
     assert_eq!(init_rep.isos_written[0].filename, "first-os.iso");
@@ -2657,14 +2828,23 @@ fn multiboot_usb_init_list_and_in_place_iso_append() {
     {
         let mut h = backend.open_ro(&mock.info).unwrap();
         let mut exfat = ExFatReader::open(&mut *h, &data_layout).unwrap();
-        assert_eq!(exfat.read_file_to_vec("isos/first-os.iso").unwrap(), iso1_data);
-        assert_eq!(exfat.read_file_to_vec("isos/second-os.iso").unwrap(), iso2_data);
+        assert_eq!(
+            exfat.read_file_to_vec("isos/first-os.iso").unwrap(),
+            iso1_data
+        );
+        assert_eq!(
+            exfat.read_file_to_vec("isos/second-os.iso").unwrap(),
+            iso2_data
+        );
     }
 
     {
         let mut h = backend.open_ro(&mock.info).unwrap();
-        let esp_fs =
-            FileSystem::new(AlignedPartitionIo::new(&mut *h, &esp_layout), FsOptions::new()).unwrap();
+        let esp_fs = FileSystem::new(
+            AlignedPartitionIo::new(&mut *h, &esp_layout),
+            FsOptions::new(),
+        )
+        .unwrap();
         let mut got_x64 = Vec::new();
         esp_fs
             .root_dir()
@@ -2817,8 +2997,11 @@ fn windows_vista_rtm_auto_bios_and_sp1_uefi_bcd_fallback() {
         byte_length: ((64 * 1024 * 1024 / 512) - 2048 - 34) * 512,
         mbr_disk_signature: None,
     };
-    let fs_vol =
-        FileSystem::new(AlignedPartitionIo::new(&mut *handle, &layout), FsOptions::new()).unwrap();
+    let fs_vol = FileSystem::new(
+        AlignedPartitionIo::new(&mut *handle, &layout),
+        FsOptions::new(),
+    )
+    .unwrap();
     let mut got_bcd = Vec::new();
     fs_vol
         .root_dir()
@@ -2987,7 +3170,8 @@ fn checksum_md5_sha1_sha256_sha512_official_vectors_and_file_verification() {
     );
 
     // 4. Direct verify_file_checksum
-    let ver = verify_file_checksum(&fox_file, &cs_fox.sha1, &NoopProgress, &CancelToken::new()).unwrap();
+    let ver =
+        verify_file_checksum(&fox_file, &cs_fox.sha1, &NoopProgress, &CancelToken::new()).unwrap();
     assert!(ver.matched);
     assert_eq!(ver.algorithm, ChecksumAlgorithm::Sha1);
 
@@ -3002,8 +3186,9 @@ fn checksum_md5_sha1_sha256_sha512_official_vectors_and_file_verification() {
     assert_eq!(parse_checksum_file(&sums_text).len(), 2);
     fs::write(&sums_path, &sums_text).unwrap();
 
-    let fver = verify_against_checksum_file(&fox_file, &sums_path, &NoopProgress, &CancelToken::new())
-        .unwrap();
+    let fver =
+        verify_against_checksum_file(&fox_file, &sums_path, &NoopProgress, &CancelToken::new())
+            .unwrap();
     assert!(fver.matched);
     assert_eq!(fver.algorithm, ChecksumAlgorithm::Sha256); // Prefers stronger SHA-256 over MD5
 }

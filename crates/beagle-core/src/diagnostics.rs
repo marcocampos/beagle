@@ -1,4 +1,5 @@
 use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
+use crate::io_util::{le_u32, le_u64};
 use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
@@ -119,17 +120,12 @@ impl<'a> DiskChecker<'a> {
         });
         self.backend.unmount(&device)?;
 
-        let nonce = u64::from_le_bytes(Uuid::new_v4().as_bytes()[0..8].try_into().unwrap());
+        let nonce = le_u64(Uuid::new_v4().as_bytes(), 0);
 
         let mut report = match options.mode {
-            DiskCheckMode::QuickFakeCapacity => self.run_quick_probe(
-                &device,
-                usable_bytes,
-                block_size,
-                nonce,
-                progress,
-                cancel,
-            )?,
+            DiskCheckMode::QuickFakeCapacity => {
+                self.run_quick_probe(&device, usable_bytes, block_size, nonce, progress, cancel)?
+            }
             DiskCheckMode::FullBadBlocks { passes } => self.run_full_scan(
                 &device,
                 usable_bytes,
@@ -190,7 +186,11 @@ impl<'a> DiskChecker<'a> {
         for &off in &offsets {
             cancel.check()?;
             fill_tagged_block(&mut buf, nonce, off, 0);
-            if handle.seek(SeekFrom::Start(off)).and_then(|_| handle.write_all(&buf)).is_err() {
+            if handle
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| handle.write_all(&buf))
+                .is_err()
+            {
                 bad_block_count += 1;
                 if bad_blocks.len() < MAX_RECORDED_BAD_BLOCKS {
                     bad_blocks.push(BadBlockRecord {
@@ -230,7 +230,9 @@ impl<'a> DiskChecker<'a> {
 
         for &off in &offsets {
             cancel.check()?;
-            let rd = ro.seek(SeekFrom::Start(off)).and_then(|_| read_exact_buf(&mut *ro, &mut buf));
+            let rd = ro
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| read_exact_buf(&mut *ro, &mut buf));
             match rd {
                 Err(_) => {
                     bad_block_count += 1;
@@ -247,7 +249,10 @@ impl<'a> DiskChecker<'a> {
                         highest_good_end = Some(off + block_size as u64);
                     }
                     Err(kind) => {
-                        if let BadBlockKind::WrapAround { aliased_from_offset } = kind {
+                        if let BadBlockKind::WrapAround {
+                            aliased_from_offset,
+                        } = kind
+                        {
                             wrap_around_detected = true;
                             if aliased_from_offset > off {
                                 let delta = aliased_from_offset - off;
@@ -436,7 +441,10 @@ impl<'a> DiskChecker<'a> {
                                 }
                             }
                             Err(kind) => {
-                                if let BadBlockKind::WrapAround { aliased_from_offset } = kind {
+                                if let BadBlockKind::WrapAround {
+                                    aliased_from_offset,
+                                } = kind
+                                {
                                     wrap_around_detected = true;
                                     if aliased_from_offset > blk_off {
                                         let delta = aliased_from_offset - blk_off;
@@ -594,12 +602,12 @@ pub fn verify_tagged_block(
     if &buf[0..8] != BLOCK_MAGIC {
         return Err(BadBlockKind::WriteDropped);
     }
-    let got_nonce = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let got_nonce = le_u64(buf, 8);
     if got_nonce != expected_nonce {
         return Err(BadBlockKind::WriteDropped);
     }
-    let got_offset = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let got_pass = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+    let got_offset = le_u64(buf, 16);
+    let got_pass = le_u32(buf, 24);
     if got_offset != expected_offset {
         return Err(BadBlockKind::WrapAround {
             aliased_from_offset: got_offset,
@@ -609,7 +617,7 @@ pub fn verify_tagged_block(
         return Err(BadBlockKind::BitCorruption);
     }
 
-    let stored_crc = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+    let stored_crc = le_u32(buf, 28);
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&buf[0..28]);
     hasher.update(&buf[32..]);

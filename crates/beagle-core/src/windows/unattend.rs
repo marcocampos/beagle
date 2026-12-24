@@ -40,7 +40,10 @@ impl WindowsUnattendOptions {
     pub fn is_enabled(&self) -> bool {
         self.bypass_hardware_checks
             || self.bypass_msa
-            || self.local_account.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .local_account
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
             || self.disable_privacy_questions
             || self.disable_bitlocker
             || self.image_index.is_some()
@@ -71,7 +74,10 @@ impl WindowsUnattendOptions {
             const FORBIDDEN: &[char] = &[
                 '"', '/', '\\', '[', ']', ':', ';', '|', '=', ',', '+', '*', '?', '<', '>', '@',
             ];
-            if trimmed.chars().any(|c| c.is_control() || FORBIDDEN.contains(&c)) {
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() || FORBIDDEN.contains(&c))
+            {
                 return Err(BeagleError::PlatformError(format!(
                     "Windows local account username '{trimmed}' contains invalid characters"
                 )));
@@ -185,12 +191,18 @@ impl WindowsUnattendOptions {
                 xml.push_str("      <OOBE>\r\n");
                 if self.disable_privacy_questions {
                     xml.push_str("        <HideEULAPage>true</HideEULAPage>\r\n");
-                    xml.push_str("        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\r\n");
+                    xml.push_str(
+                        "        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\r\n",
+                    );
                     xml.push_str("        <ProtectYourPC>3</ProtectYourPC>\r\n");
                 }
                 if self.bypass_msa {
-                    xml.push_str("        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\r\n");
-                    xml.push_str("        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\r\n");
+                    xml.push_str(
+                        "        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\r\n",
+                    );
+                    xml.push_str(
+                        "        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\r\n",
+                    );
                 }
                 xml.push_str("      </OOBE>\r\n");
             }
@@ -201,7 +213,9 @@ impl WindowsUnattendOptions {
                 xml.push_str("        <LocalAccounts>\r\n");
                 xml.push_str("          <LocalAccount wcm:action=\"add\">\r\n");
                 xml.push_str(&format!("            <Name>{escaped}</Name>\r\n"));
-                xml.push_str(&format!("            <DisplayName>{escaped}</DisplayName>\r\n"));
+                xml.push_str(&format!(
+                    "            <DisplayName>{escaped}</DisplayName>\r\n"
+                ));
                 xml.push_str("            <Group>Administrators</Group>\r\n");
                 xml.push_str("            <Password>\r\n");
                 xml.push_str("              <Value></Value>\r\n");

@@ -2,11 +2,12 @@ use beagle_core::device::MockBackend;
 use beagle_core::{
     BeagleError, BiosBootTarget, CancelToken, DeviceBackend, DeviceEvent, DeviceFilter,
     DeviceSafetyPolicy, DiskCheckMode, DiskCheckOptions, DiskChecker, DistroId, DownloadOptions,
-    DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashStage, FnProgress, FreeDosOptions,
-    IsoArch, IsoDownloader, IsoFilesystem, MockDevice, MultiBootInitOptions, PartitionScheme,
-    ProgressEvent, TargetSystem, WindowsUnattendOptions, add_multiboot_iso, compute_file_checksums,
-    create_freedos_usb, default_backend, default_downloads_dir, init_multiboot_usb, inspect_image,
-    list_multiboot_usb, verify_against_checksum_file, verify_file_checksum,
+    DownloadQuery, FlashEngine, FlashMode, FlashOptions, FlashStage, FreeDosOptions, IsoArch,
+    IsoDownloader, IsoFilesystem, MockDevice, MultiBootInitOptions, PartitionScheme, ProgressEvent,
+    ProgressReporter, TargetSystem, WindowsUnattendOptions, add_multiboot_iso,
+    compute_file_checksums, create_freedos_usb, default_backend, default_downloads_dir,
+    init_multiboot_usb, inspect_image, list_multiboot_usb, verify_against_checksum_file,
+    verify_file_checksum,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -432,10 +433,7 @@ impl Drop for CancelWatcherGuard {
     }
 }
 
-fn spawn_cancel_file_watcher(
-    path: Option<PathBuf>,
-    cancel: &CancelToken,
-) -> CancelWatcherGuard {
+fn spawn_cancel_file_watcher(path: Option<PathBuf>, cancel: &CancelToken) -> CancelWatcherGuard {
     let Some(cancel_path) = path else {
         return CancelWatcherGuard(None);
     };
@@ -454,9 +452,196 @@ fn spawn_cancel_file_watcher(
     CancelWatcherGuard(Some(stop))
 }
 
+fn print_json<T: serde::Serialize>(value: &T) -> beagle_core::Result<()> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| BeagleError::PlatformError(format!("JSON serialization failed: {e}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliProgressMode {
+    Flash,
+    Check,
+    Download,
+    MultiBootInit,
+    MultiBootAdd,
+    Hash,
+    StageOnly,
+}
+
+/// Unified terminal/JSON progress reporter replacing per-command `ProgressBar` boilerplate.
+struct CliProgressReporter {
+    json: bool,
+    mode: CliProgressMode,
+    bar: Mutex<Option<ProgressBar>>,
+}
+
+impl CliProgressReporter {
+    fn new(json: bool, mode: CliProgressMode) -> Self {
+        Self {
+            json,
+            mode,
+            bar: Mutex::new(None),
+        }
+    }
+
+    fn finish(&self) {
+        let taken = self.bar.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(pb) = taken {
+            pb.finish_and_clear();
+        }
+    }
+
+    fn prefix_for(&self, stage: FlashStage) -> &'static str {
+        match self.mode {
+            CliProgressMode::Flash => match stage {
+                FlashStage::Downloading => "Download",
+                FlashStage::Writing => "Writing",
+                FlashStage::Verifying => "Verifying",
+                FlashStage::Extracting => "Extracting",
+                FlashStage::SplittingWim => "Split WIM",
+                _ => "Working",
+            },
+            CliProgressMode::Check => match stage {
+                FlashStage::Writing => "Writing",
+                FlashStage::Verifying => "Verifying",
+                _ => "Checking",
+            },
+            CliProgressMode::Download => match stage {
+                FlashStage::Downloading => "Downloading",
+                FlashStage::Verifying => "Verifying",
+                _ => "Working",
+            },
+            CliProgressMode::MultiBootInit => match stage {
+                FlashStage::Writing => "Copying",
+                FlashStage::Verifying => "Verifying",
+                _ => "Working",
+            },
+            CliProgressMode::MultiBootAdd => match stage {
+                FlashStage::Writing => "Appending",
+                FlashStage::Verifying => "Verifying",
+                _ => "Working",
+            },
+            CliProgressMode::Hash => "Hashing",
+            CliProgressMode::StageOnly => "Working",
+        }
+    }
+
+    fn bar_template(&self, has_total: bool) -> &'static str {
+        match (self.mode, has_total) {
+            (CliProgressMode::Flash, true) => {
+                "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}"
+            }
+            (CliProgressMode::Flash, false) => {
+                "{prefix:>10} {spinner} {bytes} ({bytes_per_sec}) {msg}"
+            }
+            (CliProgressMode::Check, _) => {
+                "{prefix:>10.cyan.bold} [{bar:35.green/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
+            }
+            (CliProgressMode::Download, true) => {
+                "{prefix:>11} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
+            }
+            (CliProgressMode::Download, false) => {
+                "{prefix:>11} {spinner} {bytes} ({bytes_per_sec})"
+            }
+            (CliProgressMode::Hash, _) => {
+                "   Hashing [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})"
+            }
+            _ => {
+                "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
+            }
+        }
+    }
+}
+
+impl Drop for CliProgressReporter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl ProgressReporter for CliProgressReporter {
+    fn on_event(&self, event: ProgressEvent) {
+        if self.json {
+            if self.mode != CliProgressMode::Hash
+                && let Ok(line) = serde_json::to_string(&event)
+            {
+                println!("{line}");
+            }
+            return;
+        }
+
+        let mut guard = self.bar.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            ProgressEvent::StageChanged { stage, message } => {
+                if self.mode == CliProgressMode::Hash {
+                    return;
+                }
+                if let Some(pb) = guard.take() {
+                    pb.finish_and_clear();
+                }
+                if stage == FlashStage::Completed {
+                    println!("✓ {message}");
+                } else {
+                    println!("→ {message}");
+                }
+            }
+            ProgressEvent::BytesProgress {
+                stage,
+                bytes_done,
+                bytes_total,
+                ..
+            } => {
+                if self.mode == CliProgressMode::StageOnly {
+                    return;
+                }
+                let pb = guard.get_or_insert_with(|| {
+                    let bar = bytes_total.map_or_else(ProgressBar::new_spinner, ProgressBar::new);
+                    let style =
+                        ProgressStyle::with_template(self.bar_template(bytes_total.is_some()))
+                            .unwrap_or_else(|_| ProgressStyle::default_bar())
+                            .progress_chars("=> ");
+                    bar.set_style(style);
+                    bar
+                });
+                if self.mode != CliProgressMode::Hash {
+                    pb.set_prefix(self.prefix_for(stage));
+                }
+                if let Some(total) = bytes_total {
+                    pb.set_length(total);
+                }
+                pb.set_position(bytes_done);
+            }
+            ProgressEvent::FileProgress {
+                path,
+                files_done,
+                files_total,
+            } => {
+                if self.mode == CliProgressMode::Flash
+                    && let Some(pb) = guard.as_ref()
+                {
+                    pb.set_message(format!("[{files_done}/{files_total}] {path}"));
+                }
+            }
+            ProgressEvent::Warning { message } => {
+                if self.mode == CliProgressMode::Hash {
+                    return;
+                }
+                if let Some(pb) = guard.as_ref() {
+                    pb.println(format!("⚠ {message}"));
+                } else {
+                    eprintln!("⚠ {message}");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn run(cli: Cli) -> beagle_core::Result<()> {
-    let root_cancel = CancelToken::new();
-    let _cancel_watcher = spawn_cancel_file_watcher(cli.cancel_file, &root_cancel);
+    let cancel = CancelToken::new();
+    let _cancel_watcher = spawn_cancel_file_watcher(cli.cancel_file, &cancel);
     match cli.command {
         Commands::List { all } => {
             let backend = default_backend();
@@ -467,8 +652,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             };
             let devices = backend.list_devices(&filter)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&devices).unwrap());
-                return Ok(());
+                return print_json(&devices);
             }
 
             if devices.is_empty() {
@@ -507,8 +691,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
         Commands::Inspect { image, files } => {
             let info = inspect_image(&image)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&info).unwrap());
-                return Ok(());
+                return print_json(&info);
             }
 
             println!("Image:            {}", info.path.display());
@@ -609,9 +792,12 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 if let Some(size_mib) = virtual_size {
                     let bytes = size_mib.saturating_mul(1024 * 1024);
                     let mock = MockDevice::create("virtual0", &target, bytes)?;
-                    (Box::new(MockBackend::new(vec![mock])), "virtual0".to_string())
+                    (
+                        Box::new(MockBackend::new(vec![mock])),
+                        "virtual0".to_string(),
+                    )
                 } else {
-                    (default_backend(), target.clone())
+                    (default_backend(), target)
                 };
             let device = backend.resolve_device(&resolved_target)?;
             let safety = DeviceSafetyPolicy {
@@ -672,138 +858,65 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 ..FlashOptions::default()
             };
 
-            let cancel = root_cancel.clone();
-            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
-
-            let reporter = FnProgress(|event: ProgressEvent| {
-                if cli.json {
-                    if let Ok(line) = serde_json::to_string(&event) {
-                        println!("{line}");
-                    }
-                    return;
-                }
-
-                let mut guard = bar_slot.lock().unwrap();
-                match event {
-                    ProgressEvent::StageChanged { stage, message } => {
-                        if let Some(pb) = guard.take() {
-                            pb.finish_and_clear();
-                        }
-                        if stage == FlashStage::Completed {
-                            println!("✓ {message}");
-                        } else {
-                            println!("→ {message}");
-                        }
-                    }
-                    ProgressEvent::BytesProgress {
-                        stage,
-                        bytes_done,
-                        bytes_total,
-                        ..
-                    } => {
-                        let pb = guard.get_or_insert_with(|| {
-                            let pb = match bytes_total {
-                                Some(total) => ProgressBar::new(total),
-                                None => ProgressBar::new_spinner(),
-                            };
-                            let template = if bytes_total.is_some() {
-                                "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}"
-                            } else {
-                                "{prefix:>10} {spinner} {bytes} ({bytes_per_sec}) {msg}"
-                            };
-                            pb.set_style(
-                                ProgressStyle::with_template(template)
-                                    .unwrap()
-                                    .progress_chars("=> "),
-                            );
-                            pb
-                        });
-                        let prefix = match stage {
-                            FlashStage::Downloading => "Download",
-                            FlashStage::Writing => "Writing",
-                            FlashStage::Verifying => "Verifying",
-                            FlashStage::Extracting => "Extracting",
-                            FlashStage::SplittingWim => "Split WIM",
-                            _ => "Working",
-                        };
-                        pb.set_prefix(prefix);
-                        if let Some(total) = bytes_total {
-                            pb.set_length(total);
-                        }
-                        pb.set_position(bytes_done);
-                    }
-                    ProgressEvent::FileProgress {
-                        path,
-                        files_done,
-                        files_total,
-                    } => {
-                        let msg = format!("[{files_done}/{files_total}] {path}");
-                        if let Some(pb) = guard.as_ref() {
-                            pb.set_message(msg);
-                        }
-                    }
-                    ProgressEvent::Warning { message } => {
-                        if let Some(pb) = guard.as_ref() {
-                            pb.println(format!("⚠ {message}"));
-                        } else {
-                            eprintln!("⚠ {message}");
-                        }
-                    }
-                }
-            });
+            let reporter = CliProgressReporter::new(cli.json, CliProgressMode::Flash);
 
             // One-step Download -> Flash when `image` is `download:<distro>` or `http(s)://...`
-            let local_image_path: PathBuf = if let Some(distro_str) = image.strip_prefix("download:") {
-                let parsed_distro: DistroId = distro_str
-                    .parse()
-                    .map_err(|e: String| BeagleError::DownloadError(e))?;
-                let parsed_arch: IsoArch = dl_arch
-                    .parse()
-                    .map_err(|e: String| BeagleError::DownloadError(e))?;
-                let downloader = IsoDownloader::new();
-                let mut rel = downloader.resolve(&DownloadQuery {
-                    distro: parsed_distro,
-                    variant: dl_variant,
-                    version: dl_version,
-                    arch: parsed_arch,
-                    language: dl_lang,
-                })?;
-                if let Some(override_sha) = sha256 {
-                    rel.sha256 = Some(override_sha);
-                }
-                let dl_opts = DownloadOptions {
-                    output_dir: dl_dir.unwrap_or_else(default_downloads_dir),
-                    output_path: None,
-                    resume: true,
-                    verify_sha256: !no_verify,
-                    overwrite: false,
+            let local_image_path: PathBuf =
+                if let Some(distro_str) = image.strip_prefix("download:") {
+                    let parsed_distro: DistroId = distro_str
+                        .parse()
+                        .map_err(|e: String| BeagleError::DownloadError(e))?;
+                    let parsed_arch: IsoArch = dl_arch
+                        .parse()
+                        .map_err(|e: String| BeagleError::DownloadError(e))?;
+                    let downloader = IsoDownloader::new();
+                    let mut rel = downloader.resolve(&DownloadQuery {
+                        distro: parsed_distro,
+                        variant: dl_variant,
+                        version: dl_version,
+                        arch: parsed_arch,
+                        language: dl_lang,
+                    })?;
+                    if let Some(override_sha) = sha256 {
+                        rel.sha256 = Some(override_sha);
+                    }
+                    let dl_opts = DownloadOptions {
+                        output_dir: dl_dir.unwrap_or_else(default_downloads_dir),
+                        output_path: None,
+                        resume: true,
+                        verify_sha256: !no_verify,
+                        overwrite: false,
+                    };
+                    let dl_rep = downloader.download(&rel, &dl_opts, &reporter, &cancel)?;
+                    dl_rep.output_path
+                } else if image.starts_with("https://") || image.starts_with("http://") {
+                    let downloader = IsoDownloader::new();
+                    let dl_opts = DownloadOptions {
+                        output_dir: dl_dir.unwrap_or_else(default_downloads_dir),
+                        output_path: None,
+                        resume: true,
+                        verify_sha256: !no_verify,
+                        overwrite: false,
+                    };
+                    let dl_rep =
+                        downloader.download_url(&image, sha256, &dl_opts, &reporter, &cancel)?;
+                    dl_rep.output_path
+                } else {
+                    PathBuf::from(&image)
                 };
-                let dl_rep = downloader.download(&rel, &dl_opts, &reporter, &cancel)?;
-                dl_rep.output_path
-            } else if image.starts_with("https://") || image.starts_with("http://") {
-                let downloader = IsoDownloader::new();
-                let dl_opts = DownloadOptions {
-                    output_dir: dl_dir.unwrap_or_else(default_downloads_dir),
-                    output_path: None,
-                    resume: true,
-                    verify_sha256: !no_verify,
-                    overwrite: false,
-                };
-                let dl_rep = downloader.download_url(&image, sha256, &dl_opts, &reporter, &cancel)?;
-                dl_rep.output_path
-            } else {
-                PathBuf::from(&image)
-            };
 
             let engine = FlashEngine::new(backend.as_ref());
-            let report = engine.flash(&local_image_path, &resolved_target, &options, &reporter, &cancel)?;
-
-            if let Some(pb) = bar_slot.lock().unwrap().take() {
-                pb.finish_and_clear();
-            }
+            let report = engine.flash(
+                &local_image_path,
+                &resolved_target,
+                &options,
+                &reporter,
+                &cancel,
+            )?;
+            reporter.finish();
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report)?;
             } else {
                 let extra = match (
                     report.partition_scheme,
@@ -851,9 +964,12 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 if let Some(size_mib) = virtual_size {
                     let bytes = size_mib.saturating_mul(1024 * 1024);
                     let mock = MockDevice::create("virtual0", &target, bytes)?;
-                    (Box::new(MockBackend::new(vec![mock])), "virtual0".to_string())
+                    (
+                        Box::new(MockBackend::new(vec![mock])),
+                        "virtual0".to_string(),
+                    )
                 } else {
-                    (default_backend(), target.clone())
+                    (default_backend(), target)
                 };
             let device = backend.resolve_device(&resolved_target)?;
             let safety = DeviceSafetyPolicy {
@@ -888,26 +1004,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 eject,
                 safety,
             };
-            let cancel = root_cancel.clone();
-            let reporter = FnProgress(|event: ProgressEvent| {
-                if cli.json {
-                    if let Ok(line) = serde_json::to_string(&event) {
-                        println!("{line}");
-                    }
-                    return;
-                }
-                match event {
-                    ProgressEvent::StageChanged { stage, message } => {
-                        if stage == FlashStage::Completed {
-                            println!("✓ {message}");
-                        } else {
-                            println!("→ {message}");
-                        }
-                    }
-                    ProgressEvent::Warning { message } => eprintln!("⚠ {message}"),
-                    _ => {}
-                }
-            });
+            let reporter = CliProgressReporter::new(cli.json, CliProgressMode::StageOnly);
 
             let report = create_freedos_usb(
                 backend.as_ref(),
@@ -916,9 +1013,10 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 &reporter,
                 &cancel,
             )?;
+            reporter.finish();
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report)?;
             } else {
                 println!(
                     "Done in {:.2}s — created FreeDOS USB '{}' ({} files, {}){}",
@@ -944,9 +1042,12 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 if let Some(size_mib) = virtual_size {
                     let bytes = size_mib.saturating_mul(1024 * 1024);
                     let mock = MockDevice::create("virtual0", &target, bytes)?;
-                    (Box::new(MockBackend::new(vec![mock])), "virtual0".to_string())
+                    (
+                        Box::new(MockBackend::new(vec![mock])),
+                        "virtual0".to_string(),
+                    )
                 } else {
-                    (default_backend(), target.clone())
+                    (default_backend(), target)
                 };
             let device = backend.resolve_device(&resolved_target)?;
             let safety = DeviceSafetyPolicy {
@@ -984,67 +1085,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 safety,
             };
 
-            let cancel = root_cancel.clone();
-            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
-            let reporter = FnProgress(|event: ProgressEvent| {
-                if cli.json {
-                    if let Ok(line) = serde_json::to_string(&event) {
-                        println!("{line}");
-                    }
-                    return;
-                }
-                let mut guard = bar_slot.lock().unwrap();
-                match event {
-                    ProgressEvent::StageChanged { stage, message } => {
-                        if let Some(pb) = guard.take() {
-                            pb.finish_and_clear();
-                        }
-                        if stage == FlashStage::Completed {
-                            println!("✓ {message}");
-                        } else {
-                            println!("→ {message}");
-                        }
-                    }
-                    ProgressEvent::BytesProgress {
-                        stage,
-                        bytes_done,
-                        bytes_total,
-                        ..
-                    } => {
-                        let pb = guard.get_or_insert_with(|| {
-                            let bar = match bytes_total {
-                                Some(total) => ProgressBar::new(total),
-                                None => ProgressBar::new_spinner(),
-                            };
-                            bar.set_style(
-                                ProgressStyle::with_template(
-                                    "{prefix:>10.cyan.bold} [{bar:35.green/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-                                )
-                                .unwrap()
-                                .progress_chars("=> "),
-                            );
-                            bar
-                        });
-                        pb.set_prefix(match stage {
-                            FlashStage::Writing => "Writing",
-                            FlashStage::Verifying => "Verifying",
-                            _ => "Checking",
-                        });
-                        if let Some(total) = bytes_total {
-                            pb.set_length(total);
-                        }
-                        pb.set_position(bytes_done);
-                    }
-                    ProgressEvent::Warning { message } => {
-                        if let Some(pb) = guard.as_ref() {
-                            pb.println(format!("⚠ {message}"));
-                        } else {
-                            eprintln!("⚠ {message}");
-                        }
-                    }
-                    ProgressEvent::FileProgress { .. } => {}
-                }
-            });
+            let reporter = CliProgressReporter::new(cli.json, CliProgressMode::Check);
 
             let report = DiskChecker::new(backend.as_ref()).check(
                 &resolved_target,
@@ -1052,13 +1093,10 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 &reporter,
                 &cancel,
             )?;
-
-            if let Some(pb) = bar_slot.lock().unwrap().take() {
-                pb.finish_and_clear();
-            }
+            reporter.finish();
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report)?;
             } else {
                 println!(
                     "Result: {} in {:.2}s — tested {} ({} blocks)",
@@ -1103,7 +1141,6 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             if !cli.json {
                 println!("Watching for block device events (Ctrl+C to stop)...");
             }
-            let cancel = root_cancel.clone();
             backend.watch_devices(&filter, &cancel, &mut |ev| {
                 if cli.json {
                     if let Ok(line) = serde_json::to_string(&ev) {
@@ -1154,7 +1191,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             if list {
                 let catalog = IsoDownloader::catalog();
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&catalog).unwrap());
+                    print_json(&catalog)?;
                 } else {
                     println!(
                         "{:<11} {:<14} {:<13} {:<8} DESCRIPTION",
@@ -1243,7 +1280,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
 
             if resolve_only {
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&release).unwrap());
+                    print_json(&release)?;
                 } else {
                     println!("Name:     {}", release.name);
                     println!("Filename: {}", release.filename);
@@ -1269,78 +1306,13 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                 overwrite: force,
             };
 
-            let cancel = root_cancel.clone();
-            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
-            let reporter = FnProgress(|event: ProgressEvent| {
-                if cli.json {
-                    if let Ok(line) = serde_json::to_string(&event) {
-                        println!("{line}");
-                    }
-                    return;
-                }
-                let mut guard = bar_slot.lock().unwrap();
-                match event {
-                    ProgressEvent::StageChanged { stage, message } => {
-                        if let Some(pb) = guard.take() {
-                            pb.finish_and_clear();
-                        }
-                        if stage == FlashStage::Completed {
-                            println!("✓ {message}");
-                        } else {
-                            println!("→ {message}");
-                        }
-                    }
-                    ProgressEvent::BytesProgress {
-                        stage,
-                        bytes_done,
-                        bytes_total,
-                        ..
-                    } => {
-                        let pb = guard.get_or_insert_with(|| {
-                            let pb = match bytes_total {
-                                Some(total) => ProgressBar::new(total),
-                                None => ProgressBar::new_spinner(),
-                            };
-                            let template = if bytes_total.is_some() {
-                                "{prefix:>11} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
-                            } else {
-                                "{prefix:>11} {spinner} {bytes} ({bytes_per_sec})"
-                            };
-                            pb.set_style(
-                                ProgressStyle::with_template(template)
-                                    .unwrap()
-                                    .progress_chars("=> "),
-                            );
-                            pb
-                        });
-                        pb.set_prefix(match stage {
-                            FlashStage::Downloading => "Downloading",
-                            FlashStage::Verifying => "Verifying",
-                            _ => "Working",
-                        });
-                        if let Some(total) = bytes_total {
-                            pb.set_length(total);
-                        }
-                        pb.set_position(bytes_done);
-                    }
-                    ProgressEvent::Warning { message } => {
-                        if let Some(pb) = guard.as_ref() {
-                            pb.println(format!("⚠ {message}"));
-                        } else {
-                            eprintln!("⚠ {message}");
-                        }
-                    }
-                    ProgressEvent::FileProgress { .. } => {}
-                }
-            });
+            let reporter = CliProgressReporter::new(cli.json, CliProgressMode::Download);
 
             let report = downloader.download(&release, &opts, &reporter, &cancel)?;
-            if let Some(pb) = bar_slot.lock().unwrap().take() {
-                pb.finish_and_clear();
-            }
+            reporter.finish();
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report)?;
             } else {
                 println!(
                     "Saved:   {} ({})",
@@ -1391,7 +1363,7 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                         let mock = MockDevice::create("virtual0", &target, bytes)?;
                         (Box::new(MockBackend::new(vec![mock])), "virtual0".into())
                     } else {
-                        (default_backend(), target.clone())
+                        (default_backend(), target)
                     };
 
                 let device = backend.resolve_device(&resolved_target)?;
@@ -1427,76 +1399,19 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                     eject,
                     safety,
                 };
-                let cancel = root_cancel.clone();
-                let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
-                let reporter = FnProgress(|event: ProgressEvent| {
-                    if cli.json {
-                        if let Ok(line) = serde_json::to_string(&event) {
-                            println!("{line}");
-                        }
-                        return;
-                    }
-                    let mut guard = bar_slot.lock().unwrap();
-                    match event {
-                        ProgressEvent::StageChanged { stage, message } => {
-                            if let Some(pb) = guard.take() {
-                                pb.finish_and_clear();
-                            }
-                            if stage == FlashStage::Completed {
-                                println!("✓ {message}");
-                            } else {
-                                println!("→ {message}");
-                            }
-                        }
-                        ProgressEvent::BytesProgress {
-                            stage,
-                            bytes_done,
-                            bytes_total,
-                            ..
-                        } => {
-                            let pb = guard.get_or_insert_with(|| {
-                                let pb = match bytes_total {
-                                    Some(total) => ProgressBar::new(total),
-                                    None => ProgressBar::new_spinner(),
-                                };
-                                pb.set_style(
-                                    ProgressStyle::with_template(
-                                        "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-                                    )
-                                    .unwrap()
-                                    .progress_chars("=> "),
-                                );
-                                pb
-                            });
-                            pb.set_prefix(match stage {
-                                FlashStage::Writing => "Copying",
-                                FlashStage::Verifying => "Verifying",
-                                _ => "Working",
-                            });
-                            if let Some(total) = bytes_total {
-                                pb.set_length(total);
-                            }
-                            pb.set_position(bytes_done);
-                        }
-                        ProgressEvent::Warning { message } => {
-                            if let Some(pb) = guard.as_ref() {
-                                pb.println(format!("⚠ {message}"));
-                            } else {
-                                eprintln!("⚠ {message}");
-                            }
-                        }
-                        ProgressEvent::FileProgress { .. } => {}
-                    }
-                });
+                let reporter = CliProgressReporter::new(cli.json, CliProgressMode::MultiBootInit);
 
-                let report =
-                    init_multiboot_usb(backend.as_ref(), &resolved_target, &opts, &reporter, &cancel)?;
-                if let Some(pb) = bar_slot.lock().unwrap().take() {
-                    pb.finish_and_clear();
-                }
+                let report = init_multiboot_usb(
+                    backend.as_ref(),
+                    &resolved_target,
+                    &opts,
+                    &reporter,
+                    &cancel,
+                )?;
+                reporter.finish();
 
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    print_json(&report)?;
                 } else {
                     println!(
                         "Done in {:.2}s — initialized Multi-Boot USB '{}' ({} ISO(s), {}){}",
@@ -1516,11 +1431,11 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                         let mock = MockDevice::open_existing("virtual0", &target)?;
                         (Box::new(MockBackend::new(vec![mock])), "virtual0".into())
                     } else {
-                        (default_backend(), target.clone())
+                        (default_backend(), target)
                     };
                 let status = list_multiboot_usb(backend.as_ref(), &resolved_target)?;
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                    print_json(&status)?;
                 } else {
                     println!(
                         "Multi-Boot USB: {} (label: {})",
@@ -1533,7 +1448,9 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                         format_bytes(status.free_bytes)
                     );
                     if status.isos.is_empty() {
-                        println!("ISOs:           (none — copy .iso files into /isos/ or run `beagle multiboot add`)");
+                        println!(
+                            "ISOs:           (none — copy .iso files into /isos/ or run `beagle multiboot add`)"
+                        );
                     } else {
                         println!("ISOs ({}):", status.isos.len());
                         for (i, iso) in status.isos.iter().enumerate() {
@@ -1560,72 +1477,12 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                         let mock = MockDevice::open_existing("virtual0", &target)?;
                         (Box::new(MockBackend::new(vec![mock])), "virtual0".into())
                     } else {
-                        (default_backend(), target.clone())
+                        (default_backend(), target)
                     };
                 let safety = DeviceSafetyPolicy {
                     allow_unsafe_target: allow_unsafe,
                 };
-                let cancel = root_cancel.clone();
-                let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
-                let reporter = FnProgress(|event: ProgressEvent| {
-                    if cli.json {
-                        if let Ok(line) = serde_json::to_string(&event) {
-                            println!("{line}");
-                        }
-                        return;
-                    }
-                    let mut guard = bar_slot.lock().unwrap();
-                    match event {
-                        ProgressEvent::StageChanged { stage, message } => {
-                            if let Some(pb) = guard.take() {
-                                pb.finish_and_clear();
-                            }
-                            if stage == FlashStage::Completed {
-                                println!("✓ {message}");
-                            } else {
-                                println!("→ {message}");
-                            }
-                        }
-                        ProgressEvent::BytesProgress {
-                            stage,
-                            bytes_done,
-                            bytes_total,
-                            ..
-                        } => {
-                            let pb = guard.get_or_insert_with(|| {
-                                let pb = match bytes_total {
-                                    Some(total) => ProgressBar::new(total),
-                                    None => ProgressBar::new_spinner(),
-                                };
-                                pb.set_style(
-                                    ProgressStyle::with_template(
-                                        "{prefix:>10} [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-                                    )
-                                    .unwrap()
-                                    .progress_chars("=> "),
-                                );
-                                pb
-                            });
-                            pb.set_prefix(match stage {
-                                FlashStage::Writing => "Appending",
-                                FlashStage::Verifying => "Verifying",
-                                _ => "Working",
-                            });
-                            if let Some(total) = bytes_total {
-                                pb.set_length(total);
-                            }
-                            pb.set_position(bytes_done);
-                        }
-                        ProgressEvent::Warning { message } => {
-                            if let Some(pb) = guard.as_ref() {
-                                pb.println(format!("⚠ {message}"));
-                            } else {
-                                eprintln!("⚠ {message}");
-                            }
-                        }
-                        ProgressEvent::FileProgress { .. } => {}
-                    }
-                });
+                let reporter = CliProgressReporter::new(cli.json, CliProgressMode::MultiBootAdd);
 
                 let report = add_multiboot_iso(
                     backend.as_ref(),
@@ -1636,12 +1493,10 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
                     &reporter,
                     &cancel,
                 )?;
-                if let Some(pb) = bar_slot.lock().unwrap().take() {
-                    pb.finish_and_clear();
-                }
+                reporter.finish();
 
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    print_json(&report)?;
                 } else {
                     println!(
                         "Done in {:.2}s — appended {} ({}){}",
@@ -1660,54 +1515,34 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             expected,
             checksum_file,
         } => {
-            let cancel = root_cancel.clone();
-            let bar_slot: Mutex<Option<ProgressBar>> = Mutex::new(None);
-            let reporter = FnProgress(|event: ProgressEvent| {
-                if cli.json {
-                    return;
-                }
-                let mut guard = bar_slot.lock().unwrap();
-                match event {
-                    ProgressEvent::BytesProgress {
-                        bytes_done,
-                        bytes_total,
-                        ..
-                    } => {
-                        let pb = guard.get_or_insert_with(|| {
-                            let pb = ProgressBar::new(bytes_total.unwrap_or(0));
-                            pb.set_style(
-                                ProgressStyle::with_template(
-                                    "   Hashing [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
-                                )
-                                .unwrap()
-                                .progress_chars("=> "),
-                            );
-                            pb
-                        });
-                        if let Some(total) = bytes_total {
-                            pb.set_length(total);
-                        }
-                        pb.set_position(bytes_done);
-                    }
-                    ProgressEvent::StageChanged { .. }
-                    | ProgressEvent::FileProgress { .. }
-                    | ProgressEvent::Warning { .. } => {}
-                }
-            });
+            let reporter = CliProgressReporter::new(cli.json, CliProgressMode::Hash);
 
             if let Some(sums_path) = checksum_file {
                 let ver = verify_against_checksum_file(&file, &sums_path, &reporter, &cancel)?;
-                if let Some(pb) = bar_slot.lock().unwrap().take() {
-                    pb.finish_and_clear();
-                }
+                reporter.finish();
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&ver).unwrap());
+                    print_json(&ver)?;
                 } else {
-                    println!("File:      {} ({})", ver.checksums.path.display(), format_bytes(ver.checksums.file_size));
-                    println!("Algorithm: {} (from {})", ver.algorithm, sums_path.display());
+                    println!(
+                        "File:      {} ({})",
+                        ver.checksums.path.display(),
+                        format_bytes(ver.checksums.file_size)
+                    );
+                    println!(
+                        "Algorithm: {} (from {})",
+                        ver.algorithm,
+                        sums_path.display()
+                    );
                     println!("Expected:  {}", ver.expected);
                     println!("Actual:    {}", ver.actual);
-                    println!("Result:    {}", if ver.matched { "PASS (MATCH)" } else { "FAIL (MISMATCH)" });
+                    println!(
+                        "Result:    {}",
+                        if ver.matched {
+                            "PASS (MATCH)"
+                        } else {
+                            "FAIL (MISMATCH)"
+                        }
+                    );
                 }
                 if !ver.matched {
                     return Err(BeagleError::VerificationFailed {
@@ -1720,17 +1555,26 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
 
             if let Some(exp) = expected {
                 let ver = verify_file_checksum(&file, &exp, &reporter, &cancel)?;
-                if let Some(pb) = bar_slot.lock().unwrap().take() {
-                    pb.finish_and_clear();
-                }
+                reporter.finish();
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&ver).unwrap());
+                    print_json(&ver)?;
                 } else {
-                    println!("File:      {} ({})", ver.checksums.path.display(), format_bytes(ver.checksums.file_size));
+                    println!(
+                        "File:      {} ({})",
+                        ver.checksums.path.display(),
+                        format_bytes(ver.checksums.file_size)
+                    );
                     println!("Algorithm: {}", ver.algorithm);
                     println!("Expected:  {}", ver.expected);
                     println!("Actual:    {}", ver.actual);
-                    println!("Result:    {}", if ver.matched { "PASS (MATCH)" } else { "FAIL (MISMATCH)" });
+                    println!(
+                        "Result:    {}",
+                        if ver.matched {
+                            "PASS (MATCH)"
+                        } else {
+                            "FAIL (MISMATCH)"
+                        }
+                    );
                 }
                 if !ver.matched {
                     return Err(BeagleError::VerificationFailed {
@@ -1742,13 +1586,15 @@ fn run(cli: Cli) -> beagle_core::Result<()> {
             }
 
             let c = compute_file_checksums(&file, &reporter, &cancel)?;
-            if let Some(pb) = bar_slot.lock().unwrap().take() {
-                pb.finish_and_clear();
-            }
+            reporter.finish();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&c).unwrap());
+                print_json(&c)?;
             } else {
-                println!("File:    {} ({})", c.path.display(), format_bytes(c.file_size));
+                println!(
+                    "File:    {} ({})",
+                    c.path.display(),
+                    format_bytes(c.file_size)
+                );
                 println!("MD5:     {}", c.md5);
                 println!("SHA-1:   {}", c.sha1);
                 println!("SHA-256: {}", c.sha256);

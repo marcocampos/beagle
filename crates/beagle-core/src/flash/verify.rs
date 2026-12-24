@@ -33,7 +33,10 @@ pub fn verify_raw_device(
 ) -> Result<()> {
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Verifying,
-        message: format!("Verifying {total_bytes} bytes on {}", device.raw_path.display()),
+        message: format!(
+            "Verifying {total_bytes} bytes on {}",
+            device.raw_path.display()
+        ),
     });
 
     let mut handle = backend.open_ro(device)?;
@@ -164,8 +167,9 @@ pub fn verify_fat32_files(
     }
     io.seek(SeekFrom::Start(0))?;
 
-    let fs = FileSystem::new(io, FsOptions::new())
-        .map_err(|e| BeagleError::FilesystemError(format!("failed to remount FAT32 for verify: {e}")))?;
+    let fs = FileSystem::new(io, FsOptions::new()).map_err(|e| {
+        BeagleError::FilesystemError(format!("failed to remount FAT32 for verify: {e}"))
+    })?;
     let root = fs.root_dir();
 
     let mut buf = vec![0u8; 1024 * 1024];
@@ -176,10 +180,12 @@ pub fn verify_fat32_files(
     for expected in expected_files {
         cancel.check()?;
         let rel = expected.path.trim_start_matches('/');
-        let mut file = root.open_file(rel).map_err(|e| BeagleError::VerificationFailed {
-            expected: format!("{rel} ({} bytes)", expected.size),
-            actual: format!("failed to open on target volume: {e}"),
-        })?;
+        let mut file = root
+            .open_file(rel)
+            .map_err(|e| BeagleError::VerificationFailed {
+                expected: format!("{rel} ({} bytes)", expected.size),
+                actual: format!("failed to open on target volume: {e}"),
+            })?;
 
         let mut file_bytes: u64 = 0;
         match &expected.check {
@@ -321,10 +327,12 @@ pub fn verify_exfat_files(
     for expected in expected_files {
         cancel.check()?;
         let rel = expected.path.trim_start_matches('/');
-        let entry = reader.lookup(rel).map_err(|e| BeagleError::VerificationFailed {
-            expected: format!("{rel} ({} bytes)", expected.size),
-            actual: format!("failed to locate on exFAT volume: {e}"),
-        })?;
+        let entry = reader
+            .lookup(rel)
+            .map_err(|e| BeagleError::VerificationFailed {
+                expected: format!("{rel} ({} bytes)", expected.size),
+                actual: format!("failed to locate on exFAT volume: {e}"),
+            })?;
 
         if entry.data_length != expected.size {
             return Err(BeagleError::VerificationFailed {

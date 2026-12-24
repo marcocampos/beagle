@@ -10,7 +10,10 @@
 //! ISOs (`add_multiboot_iso`).
 
 use crate::device::{BlockDevice, DeviceBackend, DeviceHandle, DeviceSafetyPolicy};
-use crate::flash::verify::{ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_exfat_files};
+use crate::flash::verify::{
+    ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_exfat_files,
+};
+use crate::io_util::{le_u32, le_u64};
 use crate::partition::exfat::{ExFatBuilder, ExFatReader, exfat_append_file};
 use crate::partition::fat32::format_and_populate_uefi_esp;
 use crate::partition::{
@@ -96,7 +99,8 @@ pub fn init_multiboot_usb(
     options.safety.validate_target(&device)?;
 
     // Validate all source ISOs upfront before erasing target
-    let mut iso_sources: Vec<(String, PathBuf, u64)> = Vec::with_capacity(options.initial_isos.len());
+    let mut iso_sources: Vec<(String, PathBuf, u64)> =
+        Vec::with_capacity(options.initial_isos.len());
     let mut total_iso_bytes: u64 = 0;
     for path in &options.initial_isos {
         let meta = fs::metadata(path).map_err(|e| BeagleError::InvalidImage {
@@ -254,7 +258,14 @@ Copy bootable .iso files into the 'isos' directory (or run `beagle multiboot add
     drop(handle);
 
     let verified = if options.verify {
-        verify_exfat_files(backend, &device, &dual.data, &expected_files, progress, cancel)?;
+        verify_exfat_files(
+            backend,
+            &device,
+            &dual.data,
+            &expected_files,
+            progress,
+            cancel,
+        )?;
         true
     } else {
         false
@@ -379,7 +390,10 @@ pub fn add_multiboot_iso(
 
     progress.on_event(ProgressEvent::StageChanged {
         stage: FlashStage::Writing,
-        message: format!("Appending {filename} into /isos/ on {}", device.device_path.display()),
+        message: format!(
+            "Appending {filename} into /isos/ on {}",
+            device.device_path.display()
+        ),
     });
 
     let mut src = BufReader::with_capacity(4 * 1024 * 1024, File::open(iso_path)?);
@@ -460,9 +474,9 @@ fn locate_exfat_data_partition(handle: &mut dyn DeviceHandle) -> Result<Partitio
     handle.seek(SeekFrom::Start(sec_u64))?;
     handle.read_exact(&mut gpt_hdr)?;
     if &gpt_hdr[0..8] == b"EFI PART" {
-        let entries_lba = u64::from_le_bytes(gpt_hdr[72..80].try_into().unwrap());
-        let num_entries = u32::from_le_bytes(gpt_hdr[80..84].try_into().unwrap()).min(32);
-        let entry_sz = u32::from_le_bytes(gpt_hdr[84..88].try_into().unwrap()) as usize;
+        let entries_lba = le_u64(&gpt_hdr, 72);
+        let num_entries = le_u32(&gpt_hdr, 80).min(32);
+        let entry_sz = le_u32(&gpt_hdr, 84) as usize;
         if entry_sz >= 128 {
             let mut table = vec![0u8; num_entries as usize * entry_sz];
             handle.seek(SeekFrom::Start(entries_lba * sec_u64))?;
@@ -473,8 +487,8 @@ fn locate_exfat_data_partition(handle: &mut dyn DeviceHandle) -> Result<Partitio
                 if ent[0..16].iter().all(|&b| b == 0) {
                     continue;
                 }
-                let first_lba = u64::from_le_bytes(ent[32..40].try_into().unwrap());
-                let last_lba = u64::from_le_bytes(ent[40..48].try_into().unwrap());
+                let first_lba = le_u64(ent, 32);
+                let last_lba = le_u64(ent, 40);
                 if last_lba <= first_lba {
                     continue;
                 }

@@ -95,7 +95,10 @@ impl<'a> AlignedPartitionIo<'a> {
         if self.phase == 0 {
             let idx = pos / CACHE_BLOCK_SIZE as u64;
             let start = idx * CACHE_BLOCK_SIZE as u64;
-            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            let len = self
+                .length
+                .saturating_sub(start)
+                .min(CACHE_BLOCK_SIZE as u64) as usize;
             (idx, start, len)
         } else if pos < self.phase as u64 {
             let len = self.length.min(self.phase as u64) as usize;
@@ -104,7 +107,10 @@ impl<'a> AlignedPartitionIo<'a> {
             let shifted = pos - self.phase as u64;
             let idx = 1 + shifted / CACHE_BLOCK_SIZE as u64;
             let start = self.phase as u64 + (idx - 1) * CACHE_BLOCK_SIZE as u64;
-            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            let len = self
+                .length
+                .saturating_sub(start)
+                .min(CACHE_BLOCK_SIZE as u64) as usize;
             (idx, start, len)
         }
     }
@@ -112,13 +118,19 @@ impl<'a> AlignedPartitionIo<'a> {
     fn block_bounds(&self, block_idx: u64) -> (u64, usize) {
         if self.phase == 0 {
             let start = block_idx * CACHE_BLOCK_SIZE as u64;
-            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            let len = self
+                .length
+                .saturating_sub(start)
+                .min(CACHE_BLOCK_SIZE as u64) as usize;
             (start, len)
         } else if block_idx == 0 {
             (0, self.length.min(self.phase as u64) as usize)
         } else {
             let start = self.phase as u64 + (block_idx - 1) * CACHE_BLOCK_SIZE as u64;
-            let len = self.length.saturating_sub(start).min(CACHE_BLOCK_SIZE as u64) as usize;
+            let len = self
+                .length
+                .saturating_sub(start)
+                .min(CACHE_BLOCK_SIZE as u64) as usize;
             (start, len)
         }
     }
@@ -211,25 +223,27 @@ impl<'a> AlignedPartitionIo<'a> {
             self.handle.seek(SeekFrom::Start(abs_offset))?;
 
             if end_i == i + 1 {
-                let block = self.cache.get_mut(&start_idx).unwrap();
-                let aligned_len = align_up(block.data.len(), self.sector_size);
-                if aligned_len == block.data.len() {
-                    self.handle.write_all(&block.data)?;
-                } else {
-                    self.flush_buf.clear();
-                    self.flush_buf.extend_from_slice(&block.data);
-                    self.flush_buf.resize(aligned_len, 0);
-                    self.handle.write_all(&self.flush_buf)?;
+                if let Some(block) = self.cache.get_mut(&start_idx) {
+                    let aligned_len = align_up(block.data.len(), self.sector_size);
+                    if aligned_len == block.data.len() {
+                        self.handle.write_all(&block.data)?;
+                    } else {
+                        self.flush_buf.clear();
+                        self.flush_buf.extend_from_slice(&block.data);
+                        self.flush_buf.resize(aligned_len, 0);
+                        self.handle.write_all(&self.flush_buf)?;
+                    }
+                    block.dirty = false;
                 }
-                block.dirty = false;
             } else {
                 let aligned_len = align_up(run_bytes, self.sector_size);
                 self.flush_buf.clear();
                 self.flush_buf.reserve(aligned_len);
                 for &k in &dirty_keys[i..end_i] {
-                    let block = self.cache.get_mut(&k).unwrap();
-                    self.flush_buf.extend_from_slice(&block.data);
-                    block.dirty = false;
+                    if let Some(block) = self.cache.get_mut(&k) {
+                        self.flush_buf.extend_from_slice(&block.data);
+                        block.dirty = false;
+                    }
                 }
                 if self.flush_buf.len() < aligned_len {
                     self.flush_buf.resize(aligned_len, 0);
@@ -264,7 +278,9 @@ impl Read for AlignedPartitionIo<'_> {
             let in_block = (self.pos - block_start) as usize;
             self.load_block(block_idx)?;
 
-            let block = self.cache.get(&block_idx).unwrap();
+            let Some(block) = self.cache.get(&block_idx) else {
+                break;
+            };
             let avail = block.data.len().saturating_sub(in_block);
             if avail == 0 {
                 break;
@@ -324,10 +340,11 @@ impl Write for AlignedPartitionIo<'_> {
             } else {
                 self.load_block(block_idx)?;
                 let t = self.next_tick();
-                let block = self.cache.get_mut(&block_idx).unwrap();
-                block.data[in_block..in_block + take].copy_from_slice(&buf[done..done + take]);
-                block.dirty = true;
-                block.last_used = t;
+                if let Some(block) = self.cache.get_mut(&block_idx) {
+                    block.data[in_block..in_block + take].copy_from_slice(&buf[done..done + take]);
+                    block.dirty = true;
+                    block.last_used = t;
+                }
             }
 
             done += take;
@@ -444,10 +461,7 @@ pub fn format_and_open_fat32<'a>(
 }
 
 /// Ensures every directory component in `rel_dir` (e.g., `"sources/en-us"`) exists on `fs`.
-pub fn ensure_dir_all<T: Read + Write + Seek>(
-    fs: &FileSystem<T>,
-    rel_dir: &str,
-) -> Result<()> {
+pub fn ensure_dir_all<T: Read + Write + Seek>(fs: &FileSystem<T>, rel_dir: &str) -> Result<()> {
     let mut dir = fs.root_dir();
     for comp in rel_dir.split('/').filter(|s| !s.is_empty()) {
         dir = dir.create_dir(comp).map_err(|e| {

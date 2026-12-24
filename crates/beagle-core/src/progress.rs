@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// High-level phase of a flash workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FlashStage {
     Inspecting,
     Downloading,
@@ -26,6 +27,7 @@ pub enum FlashStage {
 /// Designed to be serialized directly across JSON CLI output, Tauri IPC, or C-FFI callbacks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ProgressEvent {
     StageChanged {
         stage: FlashStage,
@@ -75,12 +77,26 @@ where
 }
 
 /// Cooperative cancellation token shared between a caller (CLI/GUI) and a running operation.
+///
+/// # Examples
+/// ```
+/// use beagle_core::CancelToken;
+///
+/// let token = CancelToken::new();
+/// assert!(!token.is_cancelled());
+/// assert!(token.check().is_ok());
+///
+/// token.cancel();
+/// assert!(token.is_cancelled());
+/// assert!(token.check().is_err());
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
 }
 
 impl CancelToken {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -89,6 +105,7 @@ impl CancelToken {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }

@@ -7,12 +7,12 @@ use beagle_core::{
     init_multiboot_usb,
 };
 use eframe::egui;
-use std::fs::{self, OpenOptions};
 #[cfg(target_os = "macos")]
 use std::fs::File;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
-use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -424,7 +424,8 @@ fn run_in_process(job: &GuiJob, cancel: &CancelToken, send: &(dyn Fn(JobUpdate) 
             image,
             target,
             options,
-        } => match FlashEngine::new(backend.as_ref()).flash(image, target, options, &reporter, cancel)
+        } => match FlashEngine::new(backend.as_ref())
+            .flash(image, target, options, &reporter, cancel)
         {
             Ok(rep) => {
                 let (summary, detail) = format_flash_report(&rep);
@@ -965,7 +966,10 @@ fn format_check_report(rep: &DiskCheckReport) -> (String, String) {
         rep.write_mb_per_sec, rep.read_mb_per_sec
     )];
     if let Some(real) = rep.estimated_real_bytes {
-        details.push(format!("Estimated real capacity: {}", format_bytes_human(real)));
+        details.push(format!(
+            "Estimated real capacity: {}",
+            format_bytes_human(real)
+        ));
     }
     (summary, details.join(" • "))
 }
@@ -1052,7 +1056,10 @@ pub fn spawn_download_job(
         match downloader.download(&release, &options, &reporter, &cancel) {
             Ok(rep) => {
                 let summary = if rep.skipped_existing {
-                    format!("Verified existing {} (ready to flash)", rep.release.filename)
+                    format!(
+                        "Verified existing {} (ready to flash)",
+                        rep.release.filename
+                    )
                 } else {
                     format!(
                         "Downloaded {} ({}) in {:.1}s",
@@ -1135,7 +1142,11 @@ fn dir_is_writable(dir: &Path) -> bool {
         return false;
     }
     let probe = dir.join(format!(".beagle-write-probe-{}", std::process::id()));
-    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
             true
@@ -1211,7 +1222,8 @@ fn preferred_cli_link_path() -> PathBuf {
 /// using direct filesystem writes when permitted or OS privilege elevation otherwise.
 pub fn install_cli_link_direct(cli_bin: &Path, target_link: &Path) -> Result<(), String> {
     if let Some(parent) = target_link.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
     }
     if target_link.exists() || target_link.symlink_metadata().is_ok() {
         fs::remove_file(target_link)
@@ -1250,9 +1262,9 @@ pub fn spawn_install_cli_job(
         };
 
         // Try direct unprivileged install first (works for /opt/homebrew/bin, ~/.local/bin, or writable /usr/local/bin)
-        let direct_ok = target_link
-            .parent()
-            .is_some_and(|p| dir_is_writable(p) || (!p.exists() && p.parent().is_some_and(dir_is_writable)));
+        let direct_ok = target_link.parent().is_some_and(|p| {
+            dir_is_writable(p) || (!p.exists() && p.parent().is_some_and(dir_is_writable))
+        });
         if direct_ok && install_cli_link_direct(&cli_bin, &target_link).is_ok() {
             send(JobUpdate::Finished {
                 summary: format!("Installed 'beagle' CLI to {}", target_link.display()),
@@ -1288,7 +1300,9 @@ pub fn spawn_install_cli_job(
                 Ok(out) => send(JobUpdate::Failed(
                     String::from_utf8_lossy(&out.stderr).trim().to_string(),
                 )),
-                Err(e) => send(JobUpdate::Failed(format!("Failed to launch osascript: {e}"))),
+                Err(e) => send(JobUpdate::Failed(format!(
+                    "Failed to launch osascript: {e}"
+                ))),
             }
         }
 

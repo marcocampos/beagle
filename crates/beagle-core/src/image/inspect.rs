@@ -250,9 +250,11 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
         && (windows_editions
             .iter()
             .all(|e| e.architecture.as_deref() == Some("x86"))
-            || windows_editions
-                .iter()
-                .all(|e| e.build.as_deref().is_some_and(|b| b.starts_with("6.0.6000"))));
+            || windows_editions.iter().all(|e| {
+                e.build
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("6.0.6000"))
+            }));
 
     let recommended_mode = match kind {
         ImageKind::WindowsIso if windows_legacy_bios_only => RecommendedFlashMode::WindowsBios,

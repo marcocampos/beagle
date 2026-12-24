@@ -89,7 +89,11 @@ impl IsoArchive {
             )));
         }
         let file = File::open(&self.path)?;
-        Ok(ExtentReader::new(file, item.extents.clone(), item.entry.size))
+        Ok(ExtentReader::new(
+            file,
+            item.extents.clone(),
+            item.entry.size,
+        ))
     }
 
     /// Streams a file from the ISO into `writer`, returning bytes copied.
@@ -370,9 +374,7 @@ fn udf_part_start(ctx: &UdfContext<'_>, part_ref: u16) -> Result<u64> {
         .get(&part_ref)
         .or_else(|| ctx.partitions.values().next())
         .copied()
-        .ok_or_else(|| {
-            BeagleError::ArchiveError(format!("unknown UDF partition ref {part_ref}"))
-        })
+        .ok_or_else(|| BeagleError::ArchiveError(format!("unknown UDF partition ref {part_ref}")))
 }
 
 fn udf_read_fe_extents(
@@ -521,7 +523,11 @@ fn parse_long_ads(
     Ok(())
 }
 
-fn read_extents_to_vec(file: &mut File, extents: &[FileExtent], total_size: u64) -> Result<Vec<u8>> {
+fn read_extents_to_vec(
+    file: &mut File,
+    extents: &[FileExtent],
+    total_size: u64,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(total_size as usize);
     let mut remaining = total_size as usize;
     for ext in extents {
@@ -560,7 +566,9 @@ fn udf_walk_dir(
     depth: usize,
 ) -> Result<()> {
     if depth > 64 {
-        return Err(BeagleError::ArchiveError("UDF directory nesting too deep".into()));
+        return Err(BeagleError::ArchiveError(
+            "UDF directory nesting too deep".into(),
+        ));
     }
 
     let (_ft, dir_size, dir_extents) = udf_read_fe_extents(ctx, dir_lbn, dir_part)?;
@@ -836,7 +844,7 @@ fn iso9660_walk_dir(
             multi_size += data_len;
             entries.push(InternalEntry {
                 entry: ArchiveEntry {
-                    path: multi_extent_name.take().unwrap(),
+                    path: multi_extent_name.take().unwrap_or(full_path),
                     kind: ArchiveEntryKind::File,
                     size: multi_size,
                 },

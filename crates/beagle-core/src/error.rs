@@ -6,6 +6,7 @@ pub type Result<T> = std::result::Result<T, BeagleError>;
 
 /// Structured, GUI-friendly error type returned by `beagle-core`.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum BeagleError {
     #[error("operation cancelled by user")]
     Cancelled,
@@ -64,7 +65,8 @@ pub enum BeagleError {
 
 impl BeagleError {
     /// Returns a machine-readable error code suitable for JSON APIs or FFI bindings.
-    pub fn code(&self) -> &'static str {
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
         match self {
             Self::Cancelled => "CANCELLED",
             Self::PermissionDenied { .. } => "PERMISSION_DENIED",

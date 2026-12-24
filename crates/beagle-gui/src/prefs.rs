@@ -58,7 +58,12 @@ pub fn prefs_path() -> Option<PathBuf> {
             return Some(PathBuf::from(xdg).join("beagle").join("gui.json"));
         }
         let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join(".config").join("beagle").join("gui.json"))
+        Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("beagle")
+                .join("gui.json"),
+        )
     }
 }
 
