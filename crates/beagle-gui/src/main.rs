@@ -10,7 +10,10 @@ use beagle_core::{
     MultiBootInitOptions, PartitionScheme, ProgressEvent, TargetSystem, WindowsUnattendOptions,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
-use elevate::{GuiJob, JobUpdate, format_bytes_human, is_root, spawn_download_job, spawn_job};
+use elevate::{
+    CliInstallStatus, GuiJob, JobUpdate, detect_cli_install_status, format_bytes_human, is_root,
+    spawn_download_job, spawn_install_cli_job, spawn_job,
+};
 use prefs::GuiPrefs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -83,6 +86,7 @@ struct ActiveRun {
 struct BeagleApp {
     dark_mode: bool,
     tab: ActiveTab,
+    cli_status: CliInstallStatus,
 
     // Device state (populated & live-updated via hotplug watcher)
     all_devices: Vec<BlockDevice>,
@@ -172,6 +176,7 @@ impl BeagleApp {
         let mut app = Self {
             dark_mode: prefs.dark_mode,
             tab: ActiveTab::Flash,
+            cli_status: detect_cli_install_status(),
             all_devices: Vec::new(),
             selected_device_id: None,
             show_all_disks: prefs.show_all_disks,
@@ -479,6 +484,7 @@ impl BeagleApp {
 
         if finished {
             self.active_run = None;
+            self.cli_status = detect_cli_install_status();
         }
     }
 
@@ -1558,6 +1564,45 @@ impl eframe::App for BeagleApp {
                         if ui.small_button(theme_lbl).clicked() {
                             self.dark_mode = !self.dark_mode;
                         }
+                        match self.cli_status.clone() {
+                            CliInstallStatus::Installable {
+                                cli_bin,
+                                target_link,
+                            } => {
+                                let btn = ui
+                                    .add_enabled(!is_running, egui::Button::new("Install CLI").small())
+                                    .on_hover_text(format!(
+                                        "Install 'beagle' command to {}",
+                                        target_link.display()
+                                    ));
+                                if btn.clicked() {
+                                    let cancel = CancelToken::new();
+                                    let (tx, rx) = mpsc::channel();
+                                    self.banner_result = None;
+                                    self.status_stage = format!(
+                                        "Installing CLI to {}...",
+                                        target_link.display()
+                                    );
+                                    self.progress_fraction = None;
+                                    self.progress_detail.clear();
+                                    self.progress_file.clear();
+                                    spawn_install_cli_job(cli_bin, target_link, tx, ctx.clone());
+                                    self.active_run = Some(ActiveRun { cancel, rx });
+                                }
+                            }
+                            CliInstallStatus::Installed { link_path } => {
+                                ui.label(
+                                    RichText::new("CLI ✓")
+                                        .small()
+                                        .color(Color32::from_rgb(86, 204, 157)),
+                                )
+                                .on_hover_text(format!(
+                                    "CLI available on PATH: {}",
+                                    link_path.display()
+                                ));
+                            }
+                            CliInstallStatus::Unavailable => {}
+                        }
                         let priv_badge = if is_root() {
                             RichText::new("ROOT").small().color(Color32::from_rgb(86, 204, 157))
                         } else {
@@ -1764,5 +1809,16 @@ mod tests {
         let decoded: super::prefs::GuiPrefs = serde_json::from_str(&json).unwrap();
         assert!(!decoded.dark_mode);
         assert!(!decoded.dl_auto_switch_flash);
+
+        // Verify direct CLI symlink installation into a temporary directory
+        let tmp = std::env::temp_dir().join(format!("beagle-cli-link-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_cli = tmp.join("beagle-bin");
+        std::fs::write(&fake_cli, b"#!/bin/sh\n").unwrap();
+        let link = tmp.join("bin").join("beagle");
+        super::elevate::install_cli_link_direct(&fake_cli, &link).unwrap();
+        assert!(link.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

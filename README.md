@@ -45,8 +45,8 @@ Beagle gives macOS and Linux users the power of **Rufus** and **Ventoy** in one 
 
 Grab the latest installers from [**GitHub Releases**](https://github.com/marcocampos/beagle/releases):
 
-- **macOS (Apple Silicon & Intel Universal)**: Download `Beagle-<version>-macos-universal.dmg`, drag **Beagle.app** into `/Applications`, or install with Homebrew (using the rendered `beagle.rb` / `beagle-gui.rb` release assets).
-- **Linux (`x86_64` & `aarch64`)**: Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), `.AppImage` (portable), or `.tar.gz`.
+- **macOS (Apple Silicon & Intel Universal)**: Download `Beagle-<version>-macos-universal.dmg` and drag **Beagle.app** into `/Applications` (click **Install CLI** in the app header to add `beagle` to your `PATH` automatically, or install via the Homebrew `beagle-gui.rb` cask which links `beagle` automatically).
+- **Linux (`x86_64` & `aarch64`)**: Download `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/RHEL) — both install `beagle-gui` and `beagle` onto `/usr/bin` — or run the portable `.AppImage` (pass `--cli` for CLI mode, or click **Install CLI** in the app header).
 
 ### Build from Source
 

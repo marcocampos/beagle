@@ -6,8 +6,9 @@ use beagle_core::{
     create_freedos_usb, default_backend, init_multiboot_usb,
 };
 use eframe::egui;
+use std::fs;
 #[cfg(target_os = "macos")]
-use std::fs::{self, File};
+use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
 use std::io::Read;
@@ -269,7 +270,6 @@ pub fn build_cli_args(job: &GuiJob) -> Vec<String> {
 }
 
 /// Safely POSIX-single-quotes an argument for shell execution.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn shell_quote_posix(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
@@ -874,6 +874,209 @@ pub fn spawn_download_job(
                 });
             }
             Err(e) => send(JobUpdate::Failed(e.to_string())),
+        }
+    });
+}
+
+/// Whether the bundled `beagle` CLI is already installed on the user's `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliInstallStatus {
+    /// Already accessible on `PATH` at `link_path`.
+    Installed { link_path: PathBuf },
+    /// Bundled sibling CLI exists and can be installed to `target_link`.
+    Installable {
+        cli_bin: PathBuf,
+        target_link: PathBuf,
+    },
+    /// No sibling `beagle` CLI binary found next to `beagle-gui`.
+    Unavailable,
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".beagle-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn find_beagle_on_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("beagle");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Inspects whether `beagle` is already on `PATH` or can be installed from the bundled binary.
+pub fn detect_cli_install_status() -> CliInstallStatus {
+    if let Some(existing) = find_beagle_on_path() {
+        return CliInstallStatus::Installed {
+            link_path: existing,
+        };
+    }
+
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("beagle")))
+        .filter(|p| p.is_file());
+
+    let Some(cli_bin) = sibling else {
+        return CliInstallStatus::Unavailable;
+    };
+
+    let target_link = preferred_cli_link_path();
+    CliInstallStatus::Installable {
+        cli_bin,
+        target_link,
+    }
+}
+
+fn preferred_cli_link_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let homebrew_bin = PathBuf::from("/opt/homebrew/bin");
+        if dir_is_writable(&homebrew_bin) {
+            return homebrew_bin.join("beagle");
+        }
+        PathBuf::from("/usr/local/bin/beagle")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if std::env::var_os("APPIMAGE").is_some()
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return PathBuf::from(home).join(".local/bin/beagle");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let local_bin = PathBuf::from(home).join(".local/bin");
+            if let Some(path_var) = std::env::var_os("PATH")
+                && std::env::split_paths(&path_var).any(|d| d == local_bin)
+            {
+                return local_bin.join("beagle");
+            }
+        }
+        PathBuf::from("/usr/local/bin/beagle")
+    }
+}
+
+/// Creates a symlink (or AppImage `--cli` wrapper) at `target_link` pointing to `cli_bin`,
+/// using direct filesystem writes when permitted or OS privilege elevation otherwise.
+pub fn install_cli_link_direct(cli_bin: &Path, target_link: &Path) -> Result<(), String> {
+    if let Some(parent) = target_link.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    if target_link.exists() || target_link.symlink_metadata().is_ok() {
+        fs::remove_file(target_link)
+            .map_err(|e| format!("failed replacing {}: {e}", target_link.display()))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/usr/bin/env sh\nexec {} --cli \"$@\"\n",
+            shell_quote_posix(&appimage.to_string_lossy())
+        );
+        fs::write(target_link, script)
+            .map_err(|e| format!("failed writing {}: {e}", target_link.display()))?;
+        fs::set_permissions(target_link, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed chmod {}: {e}", target_link.display()))?;
+        return Ok(());
+    }
+
+    std::os::unix::fs::symlink(cli_bin, target_link)
+        .map_err(|e| format!("failed creating symlink {}: {e}", target_link.display()))
+}
+
+/// Installs the bundled `beagle` CLI onto `PATH` on a background thread (elevating only if needed).
+pub fn spawn_install_cli_job(
+    cli_bin: PathBuf,
+    target_link: PathBuf,
+    tx: Sender<JobUpdate>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let send = move |upd: JobUpdate| {
+            let _ = tx.send(upd);
+            ctx.request_repaint();
+        };
+
+        // Try direct unprivileged install first (works for /opt/homebrew/bin, ~/.local/bin, or writable /usr/local/bin)
+        let direct_ok = target_link
+            .parent()
+            .is_some_and(|p| dir_is_writable(p) || (!p.exists() && p.parent().is_some_and(dir_is_writable)));
+        if direct_ok && install_cli_link_direct(&cli_bin, &target_link).is_ok() {
+            send(JobUpdate::Finished {
+                summary: format!("Installed 'beagle' CLI to {}", target_link.display()),
+                detail: "Open a new terminal (or run `beagle --version`) to use it.".into(),
+                passed: true,
+            });
+            return;
+        }
+
+        // Otherwise elevate cleanly via OS-native admin prompt
+        #[cfg(target_os = "macos")]
+        {
+            let parent = target_link
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/usr/local/bin".into());
+            let sh = format!(
+                "mkdir -p {} && ln -sf {} {}",
+                shell_quote_posix(&parent),
+                shell_quote_posix(&cli_bin.to_string_lossy()),
+                shell_quote_posix(&target_link.to_string_lossy())
+            );
+            let script = format!(
+                "do shell script \"{}\" with administrator privileges",
+                applescript_escape(&sh)
+            );
+            match Command::new("osascript").arg("-e").arg(&script).output() {
+                Ok(out) if out.status.success() => send(JobUpdate::Finished {
+                    summary: format!("Installed 'beagle' CLI to {}", target_link.display()),
+                    detail: "Run `beagle --version` in Terminal to verify.".into(),
+                    passed: true,
+                }),
+                Ok(out) => send(JobUpdate::Failed(
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                )),
+                Err(e) => send(JobUpdate::Failed(format!("Failed to launch osascript: {e}"))),
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let parent = target_link
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/usr/local/bin".into());
+            let sh = format!(
+                "mkdir -p {} && ln -sf {} {}",
+                shell_quote_posix(&parent),
+                shell_quote_posix(&cli_bin.to_string_lossy()),
+                shell_quote_posix(&target_link.to_string_lossy())
+            );
+            match Command::new("pkexec").arg("sh").arg("-c").arg(&sh).output() {
+                Ok(out) if out.status.success() => send(JobUpdate::Finished {
+                    summary: format!("Installed 'beagle' CLI to {}", target_link.display()),
+                    detail: "Run `beagle --version` in a terminal to verify.".into(),
+                    passed: true,
+                }),
+                Ok(out) => send(JobUpdate::Failed(
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                )),
+                Err(e) => send(JobUpdate::Failed(format!("Failed to launch pkexec: {e}"))),
+            }
         }
     });
 }
