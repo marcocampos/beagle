@@ -1,5 +1,5 @@
 cask "beagle-gui" do
-  version "0.4.2"
+  version "0.4.3"
   sha256 "REPLACE_WITH_UNIVERSAL_DMG_SHA256"
 
   url "https://github.com/marcocampos/beagle/releases/download/v#{version}/Beagle-#{version}-macos-universal.dmg"
