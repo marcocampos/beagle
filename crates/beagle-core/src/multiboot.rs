@@ -10,6 +10,7 @@
 //! ISOs (`add_multiboot_iso`).
 
 use crate::device::{BlockDevice, DeviceBackend, DeviceHandle, DeviceSafetyPolicy};
+use crate::fd_broker::{file_metadata, open_read};
 use crate::flash::verify::{
     ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_exfat_files,
 };
@@ -24,7 +25,6 @@ use crate::progress::{CancelToken, FlashStage, ProgressEvent, ProgressReporter};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
 use std::io::{BufReader, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -103,7 +103,7 @@ pub fn init_multiboot_usb(
         Vec::with_capacity(options.initial_isos.len());
     let mut total_iso_bytes: u64 = 0;
     for path in &options.initial_isos {
-        let meta = fs::metadata(path).map_err(|e| BeagleError::InvalidImage {
+        let meta = file_metadata(path).map_err(|e| BeagleError::InvalidImage {
             path: path.clone(),
             reason: format!("cannot stat ISO: {e}"),
         })?;
@@ -197,7 +197,7 @@ Copy bootable .iso files into the 'isos' directory (or run `beagle multiboot add
             files_total: total_isos,
         });
 
-        let mut src = BufReader::with_capacity(4 * 1024 * 1024, File::open(path)?);
+        let mut src = BufReader::with_capacity(4 * 1024 * 1024, open_read(path)?);
         let mut hasher = options.verify.then(Sha256::new);
         let written = exfat.write_file_from_reader(&rel, &mut src, &mut copy_buf, |chunk| {
             cancel.check()?;
@@ -355,7 +355,7 @@ pub fn add_multiboot_iso(
     let started = Instant::now();
     cancel.check()?;
 
-    let meta = fs::metadata(iso_path).map_err(|e| BeagleError::InvalidImage {
+    let meta = file_metadata(iso_path).map_err(|e| BeagleError::InvalidImage {
         path: iso_path.to_path_buf(),
         reason: format!("cannot stat ISO: {e}"),
     })?;
@@ -396,7 +396,7 @@ pub fn add_multiboot_iso(
         ),
     });
 
-    let mut src = BufReader::with_capacity(4 * 1024 * 1024, File::open(iso_path)?);
+    let mut src = BufReader::with_capacity(4 * 1024 * 1024, open_read(iso_path)?);
     let mut hasher = verify.then(Sha256::new);
     let mut done: u64 = 0;
     let write_start = Instant::now();

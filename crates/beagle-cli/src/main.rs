@@ -41,6 +41,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> beagle_core::Result<()> {
+    beagle_core::set_fd_broker_socket(cli.fd_socket);
     let cancel = CancelToken::new();
     let _cancel_watcher = spawn_cancel_file_watcher(cli.cancel_file, &cancel);
     match cli.command {

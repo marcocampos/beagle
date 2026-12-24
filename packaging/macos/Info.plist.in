@@ -30,6 +30,10 @@
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Beagle needs access to removable USB drives and SD cards to inspect, format, and flash bootable OS images.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Beagle needs access to your Downloads folder to read and save official OS ISO images.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

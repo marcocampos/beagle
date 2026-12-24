@@ -27,6 +27,7 @@ pub mod device;
 pub mod diagnostics;
 pub mod download;
 pub mod error;
+pub mod fd_broker;
 pub mod flash;
 pub mod freedos;
 pub mod image;
@@ -45,7 +46,7 @@ pub use checksum::{
 };
 pub use device::{
     BlockDevice, BusType, DeviceBackend, DeviceEvent, DeviceFilter, DeviceSafetyPolicy, MockDevice,
-    default_backend,
+    default_backend, default_interactive_backend,
 };
 pub use diagnostics::{
     BadBlockKind, BadBlockRecord, DiskCheckMode, DiskCheckOptions, DiskCheckReport, DiskChecker,
@@ -55,6 +56,9 @@ pub use download::{
     ResolvedRelease, default_downloads_dir,
 };
 pub use error::{BeagleError, Result};
+#[cfg(unix)]
+pub use fd_broker::FdBrokerServer;
+pub use fd_broker::set_fd_broker_socket;
 pub use flash::{FlashEngine, FlashMode, FlashOptions, FlashReport, TargetSystem};
 pub use freedos::{FreeDosOptions, FreeDosReport, create_freedos_usb};
 pub use image::{CompressionFormat, ImageInfo, ImageKind, inspect_image};

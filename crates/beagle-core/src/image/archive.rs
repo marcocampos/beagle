@@ -1,8 +1,10 @@
+use crate::fd_broker::open_read;
 use crate::{BeagleError, Result};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 const SECTOR_SIZE: u64 = 2048;
 
@@ -40,7 +42,7 @@ struct InternalEntry {
 /// Designed for zero-copy streaming extraction of large files (e.g. 6 GiB Windows `install.wim`)
 /// without loading file payloads into memory.
 pub struct IsoArchive {
-    path: PathBuf,
+    file: Arc<File>,
     is_udf: bool,
     volume_label: Option<String>,
     entries: Vec<InternalEntry>,
@@ -50,18 +52,31 @@ pub struct IsoArchive {
 impl IsoArchive {
     /// Opens an uncompressed ISO9660 or UDF image, preferring UDF when present (standard for Windows 10/11 ISOs).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = File::open(&path).map_err(|e| {
+        let path = path.as_ref();
+        let mut file = open_read(path).map_err(|e| {
             BeagleError::ArchiveError(format!("cannot open ISO '{}': {e}", path.display()))
         })?;
 
         // Try UDF first (Windows 10/11 ISOs put the real files in UDF and only a README stub in ISO9660).
-        if let Ok(udf_archive) = parse_udf(&mut file, &path) {
-            return Ok(udf_archive);
+        if let Ok((volume_label, entries, index)) = parse_udf(&mut file) {
+            return Ok(Self {
+                file: Arc::new(file),
+                is_udf: true,
+                volume_label,
+                entries,
+                index,
+            });
         }
 
         // Fall back to ISO9660 (preferring Joliet if present).
-        parse_iso9660(&mut file, &path)
+        let (volume_label, entries, index) = parse_iso9660(&mut file)?;
+        Ok(Self {
+            file: Arc::new(file),
+            is_udf: false,
+            volume_label,
+            entries,
+            index,
+        })
     }
 
     pub fn is_udf(&self) -> bool {
@@ -88,9 +103,8 @@ impl IsoArchive {
                 "entry '{entry_path}' is a directory, not a file"
             )));
         }
-        let file = File::open(&self.path)?;
         Ok(ExtentReader::new(
-            file,
+            Arc::clone(&self.file),
             item.extents.clone(),
             item.entry.size,
         ))
@@ -110,14 +124,14 @@ fn normalize_key(path: &str) -> String {
 
 /// Seekable reader over one or more extents inside an ISO/UDF image file.
 pub struct ExtentReader {
-    file: File,
+    file: Arc<File>,
     extents: Vec<FileExtent>,
     total_size: u64,
     pos: u64,
 }
 
 impl ExtentReader {
-    fn new(file: File, extents: Vec<FileExtent>, total_size: u64) -> Self {
+    fn new(file: Arc<File>, extents: Vec<FileExtent>, total_size: u64) -> Self {
         Self {
             file,
             extents,
@@ -159,8 +173,17 @@ impl Read for ExtentReader {
 
                 let n = match ext {
                     FileExtent::FileRegion { offset, .. } => {
-                        self.file.seek(SeekFrom::Start(offset + in_ext))?;
-                        self.file.read(&mut buf[..to_read])?
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::FileExt;
+                            self.file.read_at(&mut buf[..to_read], offset + in_ext)?
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let mut f = &*self.file;
+                            f.seek(SeekFrom::Start(offset + in_ext))?;
+                            f.read(&mut buf[..to_read])?
+                        }
                     }
                     FileExtent::Zeros { .. } => {
                         buf[..to_read].fill(0);
@@ -269,7 +292,9 @@ struct UdfContext<'a> {
     entries: Vec<InternalEntry>,
 }
 
-fn parse_udf(file: &mut File, path: &Path) -> Result<IsoArchive> {
+type ParsedArchive = (Option<String>, Vec<InternalEntry>, HashMap<String, usize>);
+
+fn parse_udf(file: &mut File) -> Result<ParsedArchive> {
     let file_len = file.metadata()?.len();
     let total_sectors = file_len / SECTOR_SIZE;
     if total_sectors < 257 {
@@ -360,13 +385,7 @@ fn parse_udf(file: &mut File, path: &Path) -> Result<IsoArchive> {
         index.insert(normalize_key(&item.entry.path), i);
     }
 
-    Ok(IsoArchive {
-        path: path.to_path_buf(),
-        is_udf: true,
-        volume_label,
-        entries: ctx.entries,
-        index,
-    })
+    Ok((volume_label, ctx.entries, index))
 }
 
 fn udf_part_start(ctx: &UdfContext<'_>, part_ref: u16) -> Result<u64> {
@@ -644,7 +663,7 @@ fn udf_walk_dir(
 // ISO9660 + Joliet Parser
 // ============================================================================
 
-fn parse_iso9660(file: &mut File, path: &Path) -> Result<IsoArchive> {
+fn parse_iso9660(file: &mut File) -> Result<ParsedArchive> {
     let mut pvd: Option<Vec<u8>> = None;
     let mut joliet_svd: Option<Vec<u8>> = None;
 
@@ -708,13 +727,7 @@ fn parse_iso9660(file: &mut File, path: &Path) -> Result<IsoArchive> {
         index.insert(normalize_key(&item.entry.path), i);
     }
 
-    Ok(IsoArchive {
-        path: path.to_path_buf(),
-        is_udf: false,
-        volume_label,
-        entries,
-        index,
-    })
+    Ok((volume_label, entries, index))
 }
 
 fn decode_iso9660_name(raw: &[u8], is_joliet: bool) -> String {

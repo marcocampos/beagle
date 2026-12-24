@@ -1,4 +1,5 @@
 use crate::device::{BlockDevice, DeviceBackend, DeviceSafetyPolicy};
+use crate::fd_broker::open_read;
 use crate::flash::verify::{
     ExpectedFatFile, ExpectedFileCheck, format_sha256_hex, verify_fat32_files,
 };
@@ -12,7 +13,7 @@ use crate::{BeagleError, Result};
 use fatfs::FileSystem;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -277,7 +278,7 @@ fn copy_host_file_into_fat<T: Read + Write + Seek>(
     files_written: &mut usize,
     expected: &mut Vec<ExpectedFatFile>,
 ) -> Result<()> {
-    let mut src = File::open(host_path)?;
+    let mut src = open_read(host_path)?;
     let mut out = create_fat_file(fs, rel_path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];

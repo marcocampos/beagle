@@ -1,9 +1,9 @@
+use crate::fd_broker::{file_metadata, open_read};
 use crate::image::archive::IsoArchive;
 use crate::image::stream::open_image_stream;
 use crate::windows::{WimEditionInfo, inspect_wim_editions};
 use crate::{BeagleError, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -114,7 +114,7 @@ pub fn detect_compression(magic: &[u8]) -> CompressionFormat {
 /// Inspects an image file (uncompressed or `.gz`/`.xz`/`.zst`) to determine its format and recommended flash mode.
 pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
     let path = path.as_ref();
-    let meta = std::fs::metadata(path).map_err(|e| BeagleError::InvalidImage {
+    let meta = file_metadata(path).map_err(|e| BeagleError::InvalidImage {
         path: path.to_path_buf(),
         reason: format!("cannot stat image: {e}"),
     })?;
@@ -128,7 +128,7 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
 
     let mut magic = [0u8; 16];
     {
-        let mut f = File::open(path)?;
+        let mut f = open_read(path)?;
         let _ = f.read(&mut magic)?;
     }
     let compression = detect_compression(&magic);

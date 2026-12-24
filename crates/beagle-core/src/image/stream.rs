@@ -1,7 +1,7 @@
+use crate::fd_broker::open_read;
 use crate::image::CompressionFormat;
 use crate::{BeagleError, Result};
 use flate2::read::MultiGzDecoder;
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use xz2::read::XzDecoder;
@@ -11,7 +11,7 @@ pub fn open_image_stream(
     path: &Path,
     compression: CompressionFormat,
 ) -> Result<Box<dyn Read + Send>> {
-    let file = File::open(path).map_err(|e| BeagleError::InvalidImage {
+    let file = open_read(path).map_err(|e| BeagleError::InvalidImage {
         path: path.to_path_buf(),
         reason: format!("cannot open image: {e}"),
     })?;

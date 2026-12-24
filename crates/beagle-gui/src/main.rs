@@ -913,17 +913,28 @@ impl eframe::App for BeagleApp {
         egui::TopBottomPanel::bottom("beagle_status")
             .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(10.0))
             .show(ctx, |ui| {
+                let mut dismiss_banner = false;
                 if let Some((ok, ref summary, ref detail)) = self.banner_result {
                     let color = if ok {
                         Color32::from_rgb(72, 199, 142)
                     } else {
                         Color32::from_rgb(241, 70, 104)
                     };
-                    ui.colored_label(color, RichText::new(summary).strong());
+                    ui.horizontal(|ui| {
+                        ui.colored_label(color, RichText::new(summary).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss_banner = true;
+                            }
+                        });
+                    });
                     if !detail.is_empty() {
                         ui.label(RichText::new(detail).size(12.0));
                     }
                     ui.add_space(4.0);
+                }
+                if dismiss_banner {
+                    self.banner_result = None;
                 }
 
                 ui.horizontal(|ui| {
@@ -969,21 +980,37 @@ impl eframe::App for BeagleApp {
                 }
             });
 
-        // Center Scrollable Body
+        // Center Scrollable Body (with pinned Flash action bar so START FLASH never scrolls off-screen)
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if self.tab != ActiveTab::Download {
-                    self.render_device_picker(ui, ctx, !is_running);
-                    ui.add_space(6.0);
-                }
-                match self.tab {
-                    ActiveTab::Flash => self.render_flash_tab(ui, ctx, !is_running),
-                    ActiveTab::MultiBoot => self.render_multiboot_tab(ui, ctx, !is_running),
-                    ActiveTab::Download => self.render_download_tab(ui, ctx, !is_running),
-                    ActiveTab::Check => self.render_check_tab(ui, !is_running),
-                    ActiveTab::FreeDos => self.render_freedos_tab(ui, !is_running),
-                }
-            });
+            if self.tab == ActiveTab::Flash {
+                egui::TopBottomPanel::bottom("beagle_flash_cta")
+                    .show_separator_line(true)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 8,
+                        bottom: 2,
+                    }))
+                    .show_inside(ui, |ui| {
+                        self.render_flash_start_button(ui, !is_running);
+                    });
+            }
+
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    if self.tab != ActiveTab::Download {
+                        self.render_device_picker(ui, ctx, !is_running);
+                        ui.add_space(6.0);
+                    }
+                    match self.tab {
+                        ActiveTab::Flash => self.render_flash_tab(ui, ctx, !is_running),
+                        ActiveTab::MultiBoot => self.render_multiboot_tab(ui, ctx, !is_running),
+                        ActiveTab::Download => self.render_download_tab(ui, ctx, !is_running),
+                        ActiveTab::Check => self.render_check_tab(ui, !is_running),
+                        ActiveTab::FreeDos => self.render_freedos_tab(ui, !is_running),
+                    }
+                });
         });
 
         self.render_confirmation_modal(ctx);

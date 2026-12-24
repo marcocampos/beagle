@@ -7,18 +7,63 @@ use crate::progress::CancelToken;
 use crate::{BeagleError, Result};
 use plist::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
-use std::path::PathBuf;
-use std::process::Command;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
-/// macOS block device backend backed by `diskutil` plist queries and `/dev/rdiskN` raw I/O.
-#[derive(Debug, Default, Clone)]
-pub struct MacOsBackend;
+/// macOS block device backend backed by native IOKit/DiskArbitration (with `diskutil` fallback)
+/// and `/dev/rdiskN` raw I/O.
+///
+/// When constructed via [`MacOsBackend::with_authopen`], opening `/dev/rdiskN` transparently falls
+/// back to Apple's built-in `/usr/libexec/authopen -stdoutpipe` (`SCM_RIGHTS`) if direct `open()`
+/// returns `PermissionDenied`, and reuses the authorized descriptor across write + verify phases so
+/// the user is prompted only once per operation.
+#[derive(Debug, Default)]
+pub struct MacOsBackend {
+    use_authopen: bool,
+    cached_rw: Mutex<Option<(PathBuf, File)>>,
+}
 
 impl MacOsBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Creates a backend that uses macOS `/usr/libexec/authopen` to obtain an authorized raw disk
+    /// file descriptor when running unprivileged (e.g. inside `beagle-gui`).
+    #[must_use]
+    pub fn with_authopen() -> Self {
+        Self {
+            use_authopen: true,
+            cached_rw: Mutex::new(None),
+        }
+    }
+
+    fn clear_cached_fd(&self) {
+        if let Ok(mut guard) = self.cached_rw.lock() {
+            *guard = None;
+        }
+    }
+
+    fn take_cloned_cached_fd(&self, raw_path: &Path) -> Option<File> {
+        let mut cloned = self.cached_rw.lock().ok().and_then(|guard| {
+            let (cached_path, file) = guard.as_ref()?;
+            (cached_path == raw_path).then(|| file.try_clone().ok())?
+        })?;
+        let _ = cloned.seek(SeekFrom::Start(0));
+        Some(cloned)
+    }
+
+    fn store_cached_fd(&self, raw_path: &Path, file: &File) {
+        if let Ok(cloned) = file.try_clone()
+            && let Ok(mut guard) = self.cached_rw.lock()
+        {
+            *guard = Some((raw_path.to_path_buf(), cloned));
+        }
     }
 
     fn run_diskutil_plist(args: &[&str]) -> Result<Value> {
@@ -256,6 +301,135 @@ fn enable_nocache(file: &std::fs::File) {
     }
 }
 
+#[repr(C)]
+struct AlignedCmsgBuf {
+    _align: [libc::cmsghdr; 0],
+    bytes: [u8; 64],
+}
+
+fn recv_scm_rights_fd(sock: &UnixStream) -> io::Result<Option<File>> {
+    let mut dummy = [0u8; 16];
+    let mut iov = libc::iovec {
+        iov_base: dummy.as_mut_ptr().cast(),
+        iov_len: dummy.len(),
+    };
+    let mut cmsg_buf = AlignedCmsgBuf {
+        _align: [],
+        bytes: [0u8; 64],
+    };
+
+    // SAFETY: `msghdr` is a plain C struct whose zeroed representation is valid on macOS.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.bytes.len() as libc::socklen_t;
+
+    loop {
+        // SAFETY: `sock` is a valid connected Unix socket and `msg` points to valid stack buffers.
+        let rc = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+        if rc >= 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+
+    // SAFETY: `CMSG_LEN` is a pure size calculation for a single `RawFd`.
+    let min_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) } as usize;
+    // SAFETY: `msg` was populated by `recvmsg` using our aligned `cmsg_buf`.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is a valid control header returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
+        let (level, ty, clen) =
+            unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len) };
+        if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && (clen as usize) >= min_len {
+            // SAFETY: `clen >= CMSG_LEN(size_of::<RawFd>())`, so `CMSG_DATA` holds a `RawFd`.
+            let fd = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>()) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly received valid file descriptor; mark it close-on-exec.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                // SAFETY: `fd` is exclusively owned by this process after `SCM_RIGHTS` receipt.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                return Ok(Some(File::from(owned)));
+            }
+        }
+        // SAFETY: `msg` and `cmsg` remain valid while walking the control buffer.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+    }
+
+    Ok(None)
+}
+
+/// Opens `path` using Apple's built-in `/usr/libexec/authopen -stdoutpipe` (`SCM_RIGHTS`).
+fn open_via_authopen(path: &Path, open_flags: libc::c_int) -> Result<File> {
+    let (parent_sock, child_sock) = UnixStream::pair().map_err(|e| {
+        BeagleError::PlatformError(format!("failed creating socketpair for authopen: {e}"))
+    })?;
+
+    let child_stdio = Stdio::from(OwnedFd::from(child_sock));
+    let child = Command::new("/usr/libexec/authopen")
+        .arg("-stdoutpipe")
+        .arg("-o")
+        .arg(open_flags.to_string())
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(child_stdio)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            BeagleError::PlatformError(format!("failed to launch /usr/libexec/authopen: {e}"))
+        })?;
+
+    let received = recv_scm_rights_fd(&parent_sock);
+    drop(parent_sock);
+
+    let (status_ok, stderr_text) = match child.wait_with_output() {
+        Ok(out) => (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
+        Err(e) => (false, e.to_string()),
+    };
+
+    if let Ok(Some(file)) = received {
+        return Ok(file);
+    }
+
+    let lower = stderr_text.to_ascii_lowercase();
+    if lower.contains("operation not permitted") || lower.contains("permission denied") {
+        return Err(BeagleError::PlatformError(format!(
+            "Permission denied opening '{}' ({}). On macOS, open System Settings -> Privacy & Security -> Files & Folders (Removable Volumes) or Full Disk Access, enable Beagle, and restart the app.",
+            path.display(),
+            stderr_text
+        )));
+    }
+    if lower.contains("cancel") || stderr_text.contains("-60006") {
+        return Err(BeagleError::Cancelled);
+    }
+    if lower.contains("authorization") || (!status_ok && stderr_text.is_empty()) {
+        return Err(BeagleError::PlatformError(format!(
+            "Administrator authorization for '{}' was cancelled or denied{}.",
+            path.display(),
+            if stderr_text.is_empty() {
+                String::new()
+            } else {
+                format!(" ({stderr_text})")
+            }
+        )));
+    }
+
+    Err(BeagleError::PlatformError(format!(
+        "authopen failed for '{}': {}",
+        path.display(),
+        stderr_text
+    )))
+}
+
 impl DeviceBackend for MacOsBackend {
     fn list_devices(&self, filter: &DeviceFilter) -> Result<Vec<BlockDevice>> {
         // Prefer direct native IOKit + DiskArbitration + getfsstat (zero subprocesses);
@@ -323,11 +497,28 @@ impl DeviceBackend for MacOsBackend {
     }
 
     fn open_rw(&self, device: &BlockDevice) -> Result<Box<dyn DeviceHandle>> {
-        let file = OpenOptions::new()
+        if let Some(file) = self.take_cloned_cached_fd(&device.raw_path) {
+            enable_nocache(&file);
+            return Ok(Box::new(FileDeviceHandle::new(
+                file,
+                device.size_bytes,
+                device.sector_size,
+            )));
+        }
+
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .open(&device.raw_path)
-            .map_err(|e| map_open_error(e, &device.raw_path))?;
+        {
+            Ok(f) => f,
+            Err(e) if self.use_authopen && e.kind() == io::ErrorKind::PermissionDenied => {
+                let f = open_via_authopen(&device.raw_path, libc::O_RDWR)?;
+                self.store_cached_fd(&device.raw_path, &f);
+                f
+            }
+            Err(e) => return Err(map_open_error(e, &device.raw_path)),
+        };
         enable_nocache(&file);
         Ok(Box::new(FileDeviceHandle::new(
             file,
@@ -337,10 +528,22 @@ impl DeviceBackend for MacOsBackend {
     }
 
     fn open_ro(&self, device: &BlockDevice) -> Result<Box<dyn DeviceHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(&device.raw_path)
-            .map_err(|e| map_open_error(e, &device.raw_path))?;
+        if let Some(file) = self.take_cloned_cached_fd(&device.raw_path) {
+            enable_nocache(&file);
+            return Ok(Box::new(FileDeviceHandle::new(
+                file,
+                device.size_bytes,
+                device.sector_size,
+            )));
+        }
+
+        let file = match OpenOptions::new().read(true).open(&device.raw_path) {
+            Ok(f) => f,
+            Err(e) if self.use_authopen && e.kind() == io::ErrorKind::PermissionDenied => {
+                open_via_authopen(&device.raw_path, libc::O_RDONLY)?
+            }
+            Err(e) => return Err(map_open_error(e, &device.raw_path)),
+        };
         enable_nocache(&file);
         Ok(Box::new(FileDeviceHandle::new(
             file,
@@ -350,11 +553,14 @@ impl DeviceBackend for MacOsBackend {
     }
 
     fn reread_partitions(&self, _device: &BlockDevice) -> Result<()> {
-        // macOS automatically probes partitions when the raw device handle closes.
+        // Release any cached authopen FD so macOS immediately probes the new partition table.
+        self.clear_cached_fd();
         Ok(())
     }
 
     fn eject(&self, device: &BlockDevice) -> Result<()> {
+        // Ensure no cached raw disk FD remains open before asking macOS to eject the device.
+        self.clear_cached_fd();
         if macos_iokit::eject_native(device).is_ok() {
             return Ok(());
         }

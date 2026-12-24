@@ -18,6 +18,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, hide = true)]
     pub(crate) cancel_file: Option<PathBuf>,
 
+    /// Internal Unix domain socket path for macOS TCC read-only FD brokering (used by GUI elevation).
+    #[arg(long, global = true, hide = true)]
+    pub(crate) fd_socket: Option<PathBuf>,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }

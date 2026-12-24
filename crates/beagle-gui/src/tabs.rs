@@ -402,9 +402,9 @@ impl BeagleApp {
                     });
                 });
         }
+    }
 
-        ui.add_space(10.0);
-
+    pub(crate) fn render_flash_start_button(&mut self, ui: &mut egui::Ui, enabled: bool) {
         let can_start = enabled
             && self.selected_device().is_some()
             && self.image_path.is_some()

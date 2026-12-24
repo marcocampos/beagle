@@ -3,38 +3,43 @@ use beagle_core::{
     DownloadOptions, DownloadQuery, FileChecksums, FlashEngine, FlashMode, FlashOptions,
     FlashReport, FlashStage, FnProgress, FreeDosOptions, FreeDosReport, IsoDownloader,
     IsoFilesystem, MultiBootInitOptions, MultiBootReport, PartitionScheme, ProgressEvent,
-    TargetSystem, add_multiboot_iso, compute_file_checksums, create_freedos_usb, default_backend,
-    init_multiboot_usb,
+    TargetSystem, add_multiboot_iso, compute_file_checksums, create_freedos_usb,
+    default_interactive_backend, init_multiboot_usb,
 };
 use eframe::egui;
-#[cfg(target_os = "macos")]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::fs;
 #[cfg(target_os = "linux")]
-use std::io::{BufRead, BufReader};
-#[cfg(target_os = "macos")]
-use std::io::{Seek, SeekFrom};
+use std::fs::OpenOptions;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader, Read};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
 use uuid::Uuid;
 
 /// RAII cleanup guard for temporary files created during elevated runs.
+#[cfg(target_os = "linux")]
 struct TempFileGuard(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl TempFileGuard {
     fn path(&self) -> &Path {
         &self.0
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -42,6 +47,7 @@ impl Drop for TempFileGuard {
 }
 
 /// Atomically creates a private (`0o600`, `O_EXCL`) file on disk.
+#[cfg(target_os = "linux")]
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     OpenOptions::new()
         .write(true)
@@ -116,6 +122,7 @@ pub fn is_root() -> bool {
 }
 
 /// Finds the sibling `beagle` CLI binary (next to `beagle-gui` or on `PATH`) for elevated runs.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn locate_beagle_cli() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -137,6 +144,7 @@ pub fn locate_beagle_cli() -> Option<PathBuf> {
 }
 
 /// Builds the exact `beagle --json ...` CLI argument vector corresponding to `job`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn build_cli_args(job: &GuiJob) -> Vec<String> {
     let mut args = vec!["--json".to_string()];
     match job {
@@ -377,8 +385,10 @@ pub fn applescript_escape(s: &str) -> String {
     out
 }
 
-/// Executes `job` on a worker thread: directly in-process when already root, or via OS-native
-/// graphical privilege elevation (`osascript` on macOS, `pkexec` on Linux) when unprivileged.
+/// Executes `job` on a worker thread:
+/// - On macOS, runs directly in-process using Apple's `/usr/libexec/authopen` (`SCM_RIGHTS`) to
+///   authorize opening `/dev/rdiskN` while keeping the GUI's native TCC access to user folders.
+/// - On Linux, runs directly in-process when already root, or elevates via `pkexec` (Polkit).
 pub fn spawn_job(job: GuiJob, cancel: CancelToken, tx: Sender<JobUpdate>, ctx: egui::Context) {
     std::thread::spawn(move || {
         let send = move |upd: JobUpdate| {
@@ -386,37 +396,42 @@ pub fn spawn_job(job: GuiJob, cancel: CancelToken, tx: Sender<JobUpdate>, ctx: e
             ctx.request_repaint();
         };
 
-        if is_root() {
+        #[cfg(target_os = "macos")]
+        {
             run_in_process(&job, &cancel, &send);
-            return;
         }
 
-        let Some(cli_bin) = locate_beagle_cli() else {
-            send(JobUpdate::Failed(
-                "Root privileges are required and the `beagle` CLI binary could not be found next to `beagle-gui` or in PATH. Build both with `cargo build --release --workspace` or run `beagle-gui` with sudo.".into(),
-            ));
-            return;
-        };
-
-        let args = build_cli_args(&job);
-        #[cfg(target_os = "macos")]
-        run_elevated_macos(&cli_bin, &args, &job, &cancel, &send);
-
-        #[cfg(target_os = "linux")]
-        run_elevated_linux(&cli_bin, &args, &job, &cancel, &send);
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(target_os = "macos"))]
         {
-            let _ = (cli_bin, args);
-            send(JobUpdate::Failed(
-                "Privilege elevation is only supported on macOS and Linux.".into(),
-            ));
+            if is_root() {
+                run_in_process(&job, &cancel, &send);
+                return;
+            }
+
+            let Some(cli_bin) = locate_beagle_cli() else {
+                send(JobUpdate::Failed(
+                    "Root privileges are required and the `beagle` CLI binary could not be found next to `beagle-gui` or in PATH. Build both with `cargo build --release --workspace` or run `beagle-gui` with sudo.".into(),
+                ));
+                return;
+            };
+
+            let args = build_cli_args(&job);
+            #[cfg(target_os = "linux")]
+            run_elevated_linux(&cli_bin, &args, &job, &cancel, &send);
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (cli_bin, args);
+                send(JobUpdate::Failed(
+                    "Privilege elevation is only supported on macOS and Linux.".into(),
+                ));
+            }
         }
     });
 }
 
 fn run_in_process(job: &GuiJob, cancel: &CancelToken, send: &(dyn Fn(JobUpdate) + Send + Sync)) {
-    let backend = default_backend();
+    let backend = default_interactive_backend();
     let reporter = FnProgress(|ev| send(JobUpdate::Progress(ev)));
 
     match job {
@@ -554,166 +569,6 @@ fn run_in_process(job: &GuiJob, cancel: &CancelToken, send: &(dyn Fn(JobUpdate) 
     }
 }
 
-#[cfg(target_os = "macos")]
-fn run_elevated_macos(
-    cli_bin: &Path,
-    args: &[String],
-    job: &GuiJob,
-    cancel: &CancelToken,
-    send: &dyn Fn(JobUpdate),
-) {
-    let run_id = Uuid::new_v4();
-    let log_guard = TempFileGuard(std::env::temp_dir().join(format!("beagle-gui-{run_id}.ndjson")));
-    let cancel_guard =
-        TempFileGuard(std::env::temp_dir().join(format!("beagle-gui-cancel-{run_id}.flag")));
-
-    if let Err(e) = create_private_file(log_guard.path()) {
-        send(JobUpdate::Failed(format!(
-            "Failed to create temporary progress stream: {e}"
-        )));
-        return;
-    }
-
-    // Build POSIX-quoted shell command passing `--cancel-file` (so non-root GUI can cancel the
-    // root `beagle` process cleanly without `EPERM`) and redirecting output to `log_guard`.
-    let mut cmd_parts = vec![
-        shell_quote_posix(&cli_bin.to_string_lossy()),
-        "--cancel-file".to_string(),
-        shell_quote_posix(&cancel_guard.path().to_string_lossy()),
-    ];
-    for a in args {
-        cmd_parts.push(shell_quote_posix(a));
-    }
-    let shell_cmd = format!(
-        "{} > {} 2>&1",
-        cmd_parts.join(" "),
-        shell_quote_posix(&log_guard.path().to_string_lossy())
-    );
-    let script = format!(
-        "do shell script \"{}\" with administrator privileges",
-        applescript_escape(&shell_cmd)
-    );
-
-    let mut child = match Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            send(JobUpdate::Failed(format!(
-                "Failed to launch macOS auth dialog: {e}"
-            )));
-            return;
-        }
-    };
-
-    // Tail the NDJSON stream while `osascript` runs for real-time progress bar updates
-    let mut read_offset = 0u64;
-    let mut all_output = String::new();
-    let mut line_remainder = String::new();
-
-    loop {
-        if cancel.is_cancelled() {
-            // Signal the elevated root `beagle` child cooperatively via the private cancel file so
-            // it stops writing cleanly instead of continuing as an orphaned root process.
-            let _ = create_private_file(cancel_guard.path());
-            let grace_deadline = Instant::now() + Duration::from_secs(3);
-            let mut exited = false;
-            while Instant::now() < grace_deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    exited = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !exited {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            send(JobUpdate::Failed("Operation cancelled by user.".into()));
-            return;
-        }
-
-        drain_file_lines(
-            log_guard.path(),
-            &mut read_offset,
-            &mut line_remainder,
-            &mut all_output,
-            send,
-        );
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // Final drain after exit
-                drain_file_lines(
-                    log_guard.path(),
-                    &mut read_offset,
-                    &mut line_remainder,
-                    &mut all_output,
-                    send,
-                );
-                if !line_remainder.trim().is_empty() {
-                    process_ndjson_line(line_remainder.trim(), send);
-                    all_output.push_str(&line_remainder);
-                }
-
-                let mut osa_err = String::new();
-                if let Some(mut se) = child.stderr.take() {
-                    let _ = se.read_to_string(&mut osa_err);
-                }
-
-                if status.success() {
-                    emit_final_json_report(job, &all_output, send);
-                } else {
-                    let err_msg = extract_error_from_output(&all_output, &osa_err);
-                    send(JobUpdate::Failed(err_msg));
-                }
-                return;
-            }
-            Ok(None) => {
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            Err(e) => {
-                send(JobUpdate::Failed(format!(
-                    "Elevated process wait failed: {e}"
-                )));
-                return;
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn drain_file_lines(
-    path: &Path,
-    read_offset: &mut u64,
-    remainder: &mut String,
-    all_output: &mut String,
-    send: &dyn Fn(JobUpdate),
-) {
-    let Ok(mut f) = File::open(path) else { return };
-    if f.seek(SeekFrom::Start(*read_offset)).is_err() {
-        return;
-    }
-    let mut chunk = String::new();
-    if let Ok(n) = f.read_to_string(&mut chunk)
-        && n > 0
-    {
-        *read_offset += n as u64;
-        all_output.push_str(&chunk);
-        remainder.push_str(&chunk);
-        while let Some(idx) = remainder.find('\n') {
-            let line = remainder[..idx].trim().to_string();
-            remainder.drain(..=idx);
-            if !line.is_empty() {
-                process_ndjson_line(&line, send);
-            }
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn run_elevated_linux(
     cli_bin: &Path,
@@ -814,6 +669,7 @@ fn run_elevated_linux(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn process_ndjson_line(line: &str, send: &dyn Fn(JobUpdate)) {
     if line.starts_with('{')
         && let Ok(ev) = serde_json::from_str::<ProgressEvent>(line)
@@ -822,6 +678,7 @@ fn process_ndjson_line(line: &str, send: &dyn Fn(JobUpdate)) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn emit_final_json_report(job: &GuiJob, all_output: &str, send: &dyn Fn(JobUpdate)) {
     // The CLI emits NDJSON event lines followed by a pretty-printed final JSON report object.
     if let Some(json_start) = all_output.rfind("\n{\n") {
@@ -881,20 +738,52 @@ fn emit_final_json_report(job: &GuiJob, all_output: &str, send: &dyn Fn(JobUpdat
     });
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn extract_error_from_output(stdout: &str, stderr: &str) -> String {
-    // Look for JSON error envelope `{"error":{"code":...,"message":...}}`
-    for src in [stderr, stdout] {
+    // 1. Prefer structured JSON error envelopes emitted by `beagle --json`:
+    //    `{"error":"CODE","message":"..."}` (actual CLI format) or `{"error":{"message":"..."}}`.
+    for src in [stdout, stderr] {
         for line in src.lines().rev() {
             let trimmed = line.trim();
             if trimmed.starts_with('{')
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str())
             {
-                return msg.to_string();
+                if val.get("error").is_some()
+                    && let Some(msg) = val.get("message").and_then(|v| v.as_str())
+                    && !msg.trim().is_empty()
+                {
+                    return msg.trim().to_string();
+                }
+                if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str())
+                    && !msg.trim().is_empty()
+                {
+                    return msg.trim().to_string();
+                }
             }
         }
     }
+
+    // 2. Clean message when the user cancels the OS administrator authentication dialog.
     let se = stderr.trim();
+    if se.contains("User canceled") || se.contains("(-128)") || se.contains("Not authorized") {
+        return "Administrator authentication was cancelled.".into();
+    }
+
+    // 3. Look for non-JSON CLI errors captured in `stdout` (on macOS, `2>&1` redirects CLI
+    //    stderr like clap errors into the NDJSON log file, while `stderr` only has osascript's
+    //    generic `0:672: execution error: The command exited with a non-zero status. (1)`).
+    let cli_err_lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !(line.starts_with('{') && serde_json::from_str::<ProgressEvent>(line).is_ok())
+        })
+        .collect();
+    if !cli_err_lines.is_empty() {
+        return cli_err_lines.join("\n");
+    }
+
     if !se.is_empty() {
         return se.to_string();
     }
@@ -1370,4 +1259,41 @@ pub fn spawn_install_cli_job(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_error_parses_cli_json_envelope_over_osascript_stderr() {
+        let cli_stdout = concat!(
+            "{\"event\":\"stage_changed\",\"stage\":\"inspecting\",\"message\":\"Inspecting image /Users/alice/Downloads/win11.iso\"}\n",
+            "{\"error\":\"INVALID_IMAGE\",\"message\":\"cannot stat image: Operation not permitted (os error 1)\"}\n"
+        );
+        let osa_stderr = "0:672: execution error: The command exited with a non-zero status. (1)\n";
+        assert_eq!(
+            extract_error_from_output(cli_stdout, osa_stderr),
+            "cannot stat image: Operation not permitted (os error 1)"
+        );
+    }
+
+    #[test]
+    fn extract_error_detects_user_cancelled_auth() {
+        let osa_stderr = "0:42: execution error: User canceled. (-128)\n";
+        assert_eq!(
+            extract_error_from_output("", osa_stderr),
+            "Administrator authentication was cancelled."
+        );
+    }
+
+    #[test]
+    fn extract_error_falls_back_to_plain_cli_error_before_osascript_wrapper() {
+        let cli_stdout = "error: unexpected argument '--bogus' found\n";
+        let osa_stderr = "0:200: execution error: The command exited with a non-zero status. (2)\n";
+        assert_eq!(
+            extract_error_from_output(cli_stdout, osa_stderr),
+            "error: unexpected argument '--bogus' found"
+        );
+    }
 }

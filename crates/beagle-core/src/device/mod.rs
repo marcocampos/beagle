@@ -292,6 +292,21 @@ pub fn default_backend() -> Box<dyn DeviceBackend> {
     }
 }
 
+/// Returns a `DeviceBackend` suited for interactive desktop GUI runs.
+///
+/// On macOS, enables Apple's built-in `/usr/libexec/authopen` (`SCM_RIGHTS`) fallback when
+/// opening `/dev/rdiskN` requires elevation, running directly in-process without `osascript`.
+pub fn default_interactive_backend() -> Box<dyn DeviceBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacOsBackend::with_authopen())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        default_backend()
+    }
+}
+
 /// Standard `std::fs::File`-backed `DeviceHandle`.
 pub(crate) struct FileDeviceHandle {
     file: std::fs::File,

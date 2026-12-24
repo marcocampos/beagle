@@ -3,6 +3,7 @@ use super::verify::{
 };
 use super::{FlashMode, FlashOptions, FlashReport, TargetSystem};
 use crate::device::{BlockDevice, DeviceBackend};
+use crate::fd_broker::{open_read, read_file_bytes};
 use crate::image::inspect::FAT32_MAX_FILE_SIZE;
 use crate::image::{
     ArchiveEntry, ArchiveEntryKind, CompressionFormat, ImageInfo, ImageKind, IsoArchive,
@@ -500,7 +501,7 @@ pub fn flash_iso(
         let mut drv_bytes: u64 = 0;
         for (rel_dest, host_src) in &driver_files {
             cancel.check()?;
-            let mut src = std::fs::File::open(host_src)?;
+            let mut src = open_read(host_src)?;
             let mut dst = create_fat_file(&fs, rel_dest)?;
             let mut h = options.verify.then(Sha256::new);
             let mut fsize: u64 = 0;
@@ -660,7 +661,7 @@ fn flash_iso_exfat(
     cancel: &CancelToken,
 ) -> Result<FlashReport> {
     let custom_efi: Option<Vec<u8>> = if let Some(ref path) = options.uefi_esp_efi_override {
-        Some(std::fs::read(path)?)
+        Some(read_file_bytes(path)?)
     } else {
         None
     };
@@ -863,7 +864,7 @@ fn flash_iso_exfat(
         let mut drv_bytes: u64 = 0;
         for (rel_dest, host_src) in &driver_files {
             cancel.check()?;
-            let mut src = std::fs::File::open(host_src)?;
+            let mut src = open_read(host_src)?;
             let mut h = options.verify.then(Sha256::new);
             let fsize =
                 exfat.write_file_from_reader(rel_dest, &mut src, &mut copy_buf, |chunk| {
