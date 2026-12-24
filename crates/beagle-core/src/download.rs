@@ -732,25 +732,57 @@ impl IsoDownloader {
             }
         };
 
-        let (filename, sha256) = entries
+        let mut candidates: Vec<(String, String)> = entries
             .into_iter()
-            .find(|(name, _)| name.ends_with(&needle) && name.starts_with("ubuntu-"))
-            .ok_or_else(|| {
-                BeagleError::DownloadError(format!(
-                    "could not find Ubuntu {version} {variant} ({deb_arch}) ISO in {sums_url}"
-                ))
-            })?;
+            .filter(|(name, _)| name.ends_with(&needle) && name.starts_with("ubuntu-"))
+            .collect();
+        if candidates.is_empty() {
+            return Err(BeagleError::DownloadError(format!(
+                "could not find Ubuntu {version} {variant} ({deb_arch}) ISO in {sums_url}"
+            )));
+        }
+
+        // Canonical keeps retired point releases (which return HTTP 403 Forbidden) earlier in
+        // SHA256SUMS and appends newer point releases (e.g. 24.04.4, 24.04.5, 24.04.5.1) below.
+        // Sort newest semantic version first and probe with HEAD to pick the latest readable ISO.
+        candidates = sort_entries_newest_first(candidates);
+
+        let mut chosen: Option<(String, String, Option<u64>)> = None;
+        for (fname, hash) in &candidates {
+            let probe_url = format!("{base_url}/{fname}");
+            match self.agent.head(&probe_url).call() {
+                Ok(resp) if (200..300).contains(&resp.status()) => {
+                    let size = resp
+                        .header("Content-Length")
+                        .and_then(|v| v.parse::<u64>().ok());
+                    chosen = Some((fname.clone(), hash.clone(), size));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let (filename, sha256, expected_size) = chosen.unwrap_or_else(|| {
+            let (f, h) = candidates.into_iter().next().unwrap();
+            (f, h, None)
+        });
+
+        let detected_ver = filename
+            .trim_start_matches("ubuntu-")
+            .split('-')
+            .next()
+            .unwrap_or(version)
+            .to_string();
 
         Ok(ResolvedRelease {
             distro: Some(DistroId::Ubuntu),
-            name: format!("Ubuntu {version} ({variant}, {deb_arch})"),
+            name: format!("Ubuntu {detected_ver} ({variant}, {deb_arch})"),
             variant,
-            version: version.to_string(),
+            version: detected_ver,
             arch: query.arch,
             url: format!("{base_url}/{filename}"),
             filename,
             sha256: Some(sha256),
-            expected_size: None,
+            expected_size,
             checksum_source: Some(sums_url),
         })
     }
@@ -791,9 +823,13 @@ impl IsoDownloader {
         let body = self.fetch_text(&sums_url)?;
         let entries = parse_sha256sums(&body);
 
-        let (filename, sha256) = entries
+        let candidates: Vec<(String, String)> = entries
             .into_iter()
-            .find(|(name, _)| name.starts_with("debian-") && name.ends_with(&suffix))
+            .filter(|(name, _)| name.starts_with("debian-") && name.ends_with(&suffix))
+            .collect();
+        let (filename, sha256) = sort_entries_newest_first(candidates)
+            .into_iter()
+            .next()
             .ok_or_else(|| {
                 BeagleError::DownloadError(format!(
                     "could not find Debian {variant} ({deb_arch}) ISO in {sums_url}"
@@ -1076,6 +1112,35 @@ fn windows_api_error(label: &str, page_url: &str, detail: &str) -> BeagleError {
         "{label} automated download resolution unavailable ({detail}). \
          Please download the official ISO in your browser from {page_url} and flash it with `beagle flash`."
     ))
+}
+
+/// Sorts `(filename, sha256)` entries by descending numeric version tuples parsed from the
+/// filename (e.g., `ubuntu-24.04.5.1-desktop-amd64.iso` before `ubuntu-24.04.4-desktop-amd64.iso`).
+pub fn sort_entries_newest_first(mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    entries.sort_by(|a, b| {
+        extract_version_tuple(&b.0)
+            .cmp(&extract_version_tuple(&a.0))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    entries
+}
+
+fn extract_version_tuple(filename: &str) -> Vec<u32> {
+    let mut best: Vec<u32> = Vec::new();
+    for token in filename.split(['-', '_', '/']) {
+        if token.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && token.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            let nums: Vec<u32> = token
+                .split('.')
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect();
+            if nums.len() >= best.len() && !nums.is_empty() {
+                best = nums;
+            }
+        }
+    }
+    best
 }
 
 /// Parses standard GNU `SHA256SUMS` / `sha256sums.txt` text into `(filename, lowercase_sha256)`.

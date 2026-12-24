@@ -2193,7 +2193,7 @@ fn build_synthetic_iso9660_files(volume_label: &str, files: &[(&str, &[u8])]) ->
 fn download_parsers_handle_ubuntu_debian_fedora_alpine_and_freedos() {
     use beagle_core::download::{
         parse_alpine_releases_yaml, parse_fedora_releases_json, parse_freedos_verify_txt,
-        parse_sha256sums,
+        parse_sha256sums, sort_entries_newest_first,
     };
     use beagle_core::{DistroId, IsoArch, IsoDownloader};
 
@@ -2202,14 +2202,24 @@ fn download_parsers_handle_ubuntu_debian_fedora_alpine_and_freedos() {
     // 1. GNU SHA256SUMS (Ubuntu/Debian/Arch format with binary '*' and './' prefixes)
     let sums = "\
 # comment line
-a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 *ubuntu-24.04.2-desktop-amd64.iso
+a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 *ubuntu-24.04.3-desktop-amd64.iso
+b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 *ubuntu-24.04.5.1-desktop-amd64.iso
+c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 *ubuntu-24.04.4-desktop-amd64.iso
 1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff  ./debian-13.0.0-amd64-netinst.iso
 short_invalid_hash  ignored.iso
 ";
     let parsed = parse_sha256sums(sums);
-    assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].0, "ubuntu-24.04.2-desktop-amd64.iso");
-    assert_eq!(parsed[1].0, "debian-13.0.0-amd64-netinst.iso");
+    assert_eq!(parsed.len(), 4);
+    let ubuntu_sorted = sort_entries_newest_first(
+        parsed
+            .iter()
+            .filter(|(n, _)| n.starts_with("ubuntu-"))
+            .cloned()
+            .collect(),
+    );
+    assert_eq!(ubuntu_sorted[0].0, "ubuntu-24.04.5.1-desktop-amd64.iso");
+    assert_eq!(ubuntu_sorted[1].0, "ubuntu-24.04.4-desktop-amd64.iso");
+    assert_eq!(ubuntu_sorted[2].0, "ubuntu-24.04.3-desktop-amd64.iso");
 
     // 2. Fedora releases.json (chooses highest numeric stable version, ignores Beta)
     let fedora_json = r#"[
