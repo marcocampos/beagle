@@ -2894,7 +2894,9 @@ fn windows_vista_rtm_auto_bios_and_sp1_uefi_bcd_fallback() {
 
     let dir = TempDir::new().unwrap();
 
-    // 1. Vista RTM (6.0.6000) ISO without bootmgr.efi -> auto-recommends WindowsBios (MBR + WindowsBootmgr)
+    // 1. Vista RTM (6.0.6000) x64 ISO — even with Microsoft's pre-SP1 `bootmgr.efi` present
+    //    (which fails on UEFI 2.x with BlInitializeLibrary 0xc0000225) — must auto-recommend
+    //    WindowsBios (MBR + WindowsBootmgr).
     let vista_rtm_xml = r#"<WIM><IMAGE INDEX="1"><NAME>Windows Vista ULTIMATE</NAME><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6000</BUILD><SPBUILD>16386</SPBUILD></VERSION></WINDOWS></IMAGE></WIM>"#;
     let vista_rtm_wim = make_wim_with_xml(vista_rtm_xml);
     let boot_wim = build_synthetic_wim(1, 2048);
@@ -2906,6 +2908,7 @@ fn windows_vista_rtm_auto_bios_and_sp1_uefi_bcd_fallback() {
             "VISTA_RTM",
             &[
                 ("BOOTMGR", b"BOOTMGR_VISTA_BIN"),
+                ("BOOTMGR.EFI", b"PRE_SP1_BROKEN_EFI_BIN"),
                 ("BOOT/BCD", &bcd_payload),
                 ("SOURCES/BOOT.WIM", &boot_wim),
                 ("SOURCES/INSTALL.WIM", &vista_rtm_wim),

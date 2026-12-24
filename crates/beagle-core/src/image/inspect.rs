@@ -242,19 +242,22 @@ pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageInfo> {
         ImageKind::Unknown
     };
 
-    // Windows Vista RTM (6.0.6000) and all 32-bit (x86) Windows Vista/7/10 ISOs lack x64 UEFI
-    // boot support; automatically recommend Legacy BIOS (MBR + BOOTMGR) for them.
-    let windows_legacy_bios_only = is_windows_iso
-        && !has_windows_efi_files
+    // Windows Vista RTM (6.0.6000) lacks UEFI 2.x x64 boot support — even though the official
+    // Vista RTM x64 DVD includes a pre-SP1 `bootmgr.efi`, it fails on UEFI 2.x firmware with
+    // `BlInitializeLibrary failed 0xc0000225` (UEFI x64 support was added in Vista SP1 6.0.6001).
+    // 32-bit (x86) Windows ISOs without EFI files also require Legacy BIOS (MBR + BOOTMGR).
+    let is_vista_rtm = !windows_editions.is_empty()
+        && windows_editions.iter().all(|e| {
+            e.build
+                .as_deref()
+                .is_some_and(|b| b.starts_with("6.0.6000"))
+        });
+    let is_x86_without_efi = !has_windows_efi_files
         && !windows_editions.is_empty()
-        && (windows_editions
+        && windows_editions
             .iter()
-            .all(|e| e.architecture.as_deref() == Some("x86"))
-            || windows_editions.iter().all(|e| {
-                e.build
-                    .as_deref()
-                    .is_some_and(|b| b.starts_with("6.0.6000"))
-            }));
+            .all(|e| e.architecture.as_deref() == Some("x86"));
+    let windows_legacy_bios_only = is_windows_iso && (is_vista_rtm || is_x86_without_efi);
 
     let recommended_mode = match kind {
         ImageKind::WindowsIso if windows_legacy_bios_only => RecommendedFlashMode::WindowsBios,
