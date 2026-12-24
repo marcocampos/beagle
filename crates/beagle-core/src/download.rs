@@ -27,6 +27,7 @@ pub enum DistroId {
     Fedora,
     Alpine,
     Arch,
+    #[serde(rename = "freedos")]
     FreeDos,
     Windows11,
     Windows10,
@@ -87,7 +88,7 @@ impl FromStr for DistroId {
             "fedora" => Ok(Self::Fedora),
             "alpine" => Ok(Self::Alpine),
             "arch" | "archlinux" => Ok(Self::Arch),
-            "freedos" | "dos" => Ok(Self::FreeDos),
+            "freedos" | "free-dos" | "dos" => Ok(Self::FreeDos),
             "windows11" | "win11" | "windows-11" => Ok(Self::Windows11),
             "windows10" | "win10" | "windows-10" => Ok(Self::Windows10),
             other => Err(format!(
@@ -417,7 +418,7 @@ impl IsoDownloader {
                 arch: IsoArch::X86_64,
                 name: "Windows 11 (Official Microsoft)".into(),
                 description:
-                    "Official Windows 11 x64 ISO resolved via Microsoft Software Download API"
+                    "Official Windows 11 x64 ISO (opens Microsoft's official download page in browser)"
                         .into(),
                 default_language: Some("English (United States)".into()),
             },
@@ -428,7 +429,7 @@ impl IsoDownloader {
                 arch: IsoArch::X86_64,
                 name: "Windows 10 (Official Microsoft)".into(),
                 description:
-                    "Official Windows 10 x64 ISO resolved via Microsoft Software Download API"
+                    "Official Windows 10 x64 ISO (opens Microsoft's official download page in browser)"
                         .into(),
                 default_language: Some("English (United States)".into()),
             },
@@ -827,6 +828,23 @@ impl IsoDownloader {
             .to_ascii_lowercase();
         let deb_arch = query.arch.debian_arch();
 
+        let is_live = matches!(
+            variant.as_str(),
+            "live-xfce"
+                | "xfce"
+                | "live-gnome"
+                | "gnome"
+                | "live-kde"
+                | "kde"
+                | "live-standard"
+                | "live"
+        );
+        if is_live && query.arch != IsoArch::X86_64 {
+            return Err(BeagleError::DownloadError(
+                "official Debian Live ISOs only support x86_64 (use --variant netinst for aarch64/arm64)".into(),
+            ));
+        }
+
         let (base_url, suffix) = match variant.as_str() {
             "netinst" | "standard" => (
                 format!("https://cdimage.debian.org/debian-cd/current/{deb_arch}/iso-cd"),
@@ -859,23 +877,11 @@ impl IsoDownloader {
         let body = self.fetch_text(&sums_url)?;
         let entries = parse_sha256sums(&body);
 
-        let candidates: Vec<(String, String)> = entries
-            .into_iter()
-            .filter(|(name, _)| {
-                name.starts_with("debian-")
-                    && !name.starts_with("debian-mac-")
-                    && !name.starts_with("debian-edu-")
-                    && name.ends_with(&suffix)
-            })
-            .collect();
-        let (filename, sha256) = sort_entries_newest_first(candidates)
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                BeagleError::DownloadError(format!(
-                    "could not find Debian {variant} ({deb_arch}) ISO in {sums_url}"
-                ))
-            })?;
+        let (filename, sha256) = select_debian_iso(entries, &suffix).ok_or_else(|| {
+            BeagleError::DownloadError(format!(
+                "could not find Debian {variant} ({deb_arch}) ISO in {sums_url}"
+            ))
+        })?;
 
         let detected_ver = filename
             .trim_start_matches("debian-live-")
@@ -922,6 +928,11 @@ impl IsoDownloader {
             .as_deref()
             .unwrap_or("standard")
             .to_ascii_lowercase();
+        if variant == "extended" && query.arch != IsoArch::X86_64 {
+            return Err(BeagleError::DownloadError(
+                "Alpine Linux 'extended' ISOs are only published for x86_64 (use --variant standard for aarch64)".into(),
+            ));
+        }
         let arch_str = query.arch.as_str();
         let base_url =
             format!("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/{arch_str}");
@@ -1186,6 +1197,21 @@ fn windows_api_error(label: &str, page_url: &str, detail: &str) -> BeagleError {
         "{label} automated download resolution unavailable ({detail}). \
          Please download the official ISO in your browser from {page_url} and flash it with `beagle flash`."
     ))
+}
+
+/// Selects the newest standard Debian ISO matching `suffix`, skipping specialized `debian-mac-`
+/// and `debian-edu-` builds.
+pub fn select_debian_iso(entries: Vec<(String, String)>, suffix: &str) -> Option<(String, String)> {
+    let candidates: Vec<(String, String)> = entries
+        .into_iter()
+        .filter(|(name, _)| {
+            name.starts_with("debian-")
+                && !name.starts_with("debian-mac-")
+                && !name.starts_with("debian-edu-")
+                && name.ends_with(suffix)
+        })
+        .collect();
+    sort_entries_newest_first(candidates).into_iter().next()
 }
 
 /// Sorts `(filename, sha256)` entries by descending numeric version tuples parsed from the
@@ -1639,6 +1665,100 @@ fn _assert_io_read<R: io::Read>() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distro_id_json_serialization_and_from_str_round_trip() {
+        for &distro in DistroId::ALL {
+            let json = serde_json::to_string(&distro).unwrap();
+            let raw = json.trim_matches('"');
+            assert_eq!(raw, distro.as_str(), "JSON name must match as_str()");
+            let parsed: DistroId = raw.parse().unwrap();
+            assert_eq!(parsed, distro);
+        }
+        // Backwards-compatible alias
+        assert_eq!("free-dos".parse::<DistroId>().unwrap(), DistroId::FreeDos);
+    }
+
+    #[test]
+    fn debian_iso_selector_skips_mac_and_edu_variants() {
+        let entries = vec![
+            (
+                "debian-mac-13.8.0-amd64-netinst.iso".to_string(),
+                "a".repeat(64),
+            ),
+            (
+                "debian-edu-13.8.0-amd64-netinst.iso".to_string(),
+                "b".repeat(64),
+            ),
+            (
+                "debian-13.8.0-amd64-netinst.iso".to_string(),
+                "c".repeat(64),
+            ),
+        ];
+        let (fname, sha) = select_debian_iso(entries, "-amd64-netinst.iso").unwrap();
+        assert_eq!(fname, "debian-13.8.0-amd64-netinst.iso");
+        assert_eq!(sha, "c".repeat(64));
+    }
+
+    #[test]
+    fn ubuntu_version_sorting_prefers_newest_point_release() {
+        let entries = vec![
+            (
+                "ubuntu-24.04.3-desktop-amd64.iso".to_string(),
+                "a".repeat(64),
+            ),
+            (
+                "ubuntu-24.04.5.1-desktop-amd64.iso".to_string(),
+                "b".repeat(64),
+            ),
+            (
+                "ubuntu-24.04.5-desktop-amd64.iso".to_string(),
+                "c".repeat(64),
+            ),
+        ];
+        let sorted = sort_entries_newest_first(entries);
+        assert_eq!(sorted[0].0, "ubuntu-24.04.5.1-desktop-amd64.iso");
+        assert_eq!(sorted[1].0, "ubuntu-24.04.5-desktop-amd64.iso");
+        assert_eq!(sorted[2].0, "ubuntu-24.04.3-desktop-amd64.iso");
+    }
+
+    #[test]
+    fn arm64_guardrails_return_actionable_errors_for_x64_only_variants() {
+        let dl = IsoDownloader::new();
+
+        let deb_err = dl
+            .resolve(&DownloadQuery {
+                distro: DistroId::Debian,
+                variant: Some("live-xfce".into()),
+                version: None,
+                arch: IsoArch::Aarch64,
+                language: None,
+            })
+            .unwrap_err();
+        assert!(deb_err.to_string().contains("netinst"));
+
+        let alp_err = dl
+            .resolve(&DownloadQuery {
+                distro: DistroId::Alpine,
+                variant: Some("extended".into()),
+                version: None,
+                arch: IsoArch::Aarch64,
+                language: None,
+            })
+            .unwrap_err();
+        assert!(alp_err.to_string().contains("standard"));
+
+        let arch_err = dl
+            .resolve(&DownloadQuery {
+                distro: DistroId::Arch,
+                variant: None,
+                version: None,
+                arch: IsoArch::Aarch64,
+                language: None,
+            })
+            .unwrap_err();
+        assert!(arch_err.to_string().contains("x86_64"));
+    }
 
     #[test]
     fn parses_double_encoded_microsoft_sku_json() {
