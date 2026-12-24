@@ -227,9 +227,12 @@ fn recv_fd(stream: &UnixStream) -> io::Result<File> {
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     while !cmsg.is_null() {
         // SAFETY: `cmsg` is a valid control header returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
-        let (level, ty, clen) =
-            unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len) };
-        if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && (clen as usize) >= min_len {
+        let (level, ty, clen) = unsafe {
+            #[allow(clippy::unnecessary_cast)]
+            let clen = (*cmsg).cmsg_len as usize;
+            ((*cmsg).cmsg_level, (*cmsg).cmsg_type, clen)
+        };
+        if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && clen >= min_len {
             // SAFETY: `clen >= CMSG_LEN(size_of::<RawFd>())`, so `CMSG_DATA` holds a `RawFd`.
             let fd = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>()) };
             if fd >= 0 {
