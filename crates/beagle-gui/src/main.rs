@@ -1,3 +1,5 @@
+#[cfg(feature = "screenshot-demo")]
+mod demo;
 mod elevate;
 mod icon;
 mod modals;
@@ -180,6 +182,8 @@ struct BeagleApp {
     update_info: Option<UpdateCheckResult>,
     update_error: Option<String>,
     update_modal_open: bool,
+    #[cfg(feature = "screenshot-demo")]
+    screenshot_runner: Option<demo::ScreenshotRunner>,
 
     // Shared progress & status state
     status_stage: String,
@@ -268,6 +272,8 @@ impl BeagleApp {
             update_info: None,
             update_error: None,
             update_modal_open: false,
+            #[cfg(feature = "screenshot-demo")]
+            screenshot_runner: demo::ScreenshotRunner::from_env(),
 
             status_stage: "Ready".into(),
             progress_fraction: None,
@@ -278,12 +284,22 @@ impl BeagleApp {
             show_log: false,
         };
 
-        if app.check_updates_on_startup && !update_check_disabled_by_env() {
+        #[cfg(feature = "screenshot-demo")]
+        let in_demo = app.screenshot_runner.is_some();
+        #[cfg(not(feature = "screenshot-demo"))]
+        let in_demo = false;
+
+        #[cfg(feature = "screenshot-demo")]
+        if in_demo {
+            app.init_demo_state();
+        }
+
+        if !in_demo && app.check_updates_on_startup && !update_check_disabled_by_env() {
             app.update_checking = true;
             check_updates_async(false, app.bg_tx.clone(), ctx.clone());
         }
 
-        if let Some(path) = initial_image {
+        if !in_demo && let Some(path) = initial_image {
             app.set_image_path(path, ctx);
         }
         app
@@ -300,6 +316,10 @@ impl BeagleApp {
     }
 
     fn save_prefs(&self) {
+        #[cfg(feature = "screenshot-demo")]
+        if self.screenshot_runner.is_some() {
+            return;
+        }
         GuiPrefs {
             dark_mode: self.dark_mode,
             show_all_disks: self.show_all_disks,
@@ -361,6 +381,11 @@ impl BeagleApp {
     }
 
     fn poll_background(&mut self) {
+        #[cfg(feature = "screenshot-demo")]
+        if self.screenshot_runner.is_some() {
+            while self.bg_rx.try_recv().is_ok() {}
+            return;
+        }
         let mut msgs = Vec::new();
         while let Ok(m) = self.bg_rx.try_recv() {
             msgs.push(m);
@@ -673,7 +698,7 @@ impl BeagleApp {
                     ui.add_space(4.0);
                     ui.colored_label(
                         Color32::from_rgb(245, 166, 35),
-                        "⚠ Non-removable/system disk selected. Protected unless 'Allow unsafe' is enabled.",
+                        "WARNING: Non-removable/system disk selected. Protected unless 'Allow unsafe' is enabled.",
                     );
                     ui.add_enabled(
                         enabled,
@@ -712,6 +737,9 @@ impl eframe::App for BeagleApp {
             egui::Visuals::light()
         });
 
+        #[cfg(feature = "screenshot-demo")]
+        self.step_screenshot_runner(ctx);
+
         self.poll_background();
         self.poll_active_job(ctx);
 
@@ -748,7 +776,7 @@ impl eframe::App for BeagleApp {
                     } else if let Some(ref info) = self.update_info
                         && info.update_available
                     {
-                        format!("⬆ v{}", info.latest_version)
+                        format!("Update: v{}", info.latest_version)
                     } else {
                         format!("v{CURRENT_VERSION}")
                     };
@@ -804,7 +832,7 @@ impl eframe::App for BeagleApp {
                             }
                             CliInstallStatus::Installed { link_path } => {
                                 ui.label(
-                                    RichText::new("CLI ✓")
+                                    RichText::new("CLI OK")
                                         .small()
                                         .color(Color32::from_rgb(86, 204, 157)),
                                 )
@@ -854,7 +882,7 @@ impl eframe::App for BeagleApp {
                                 ui.colored_label(
                                     Color32::from_rgb(86, 204, 157),
                                     RichText::new(format!(
-                                        "⬆ Beagle v{} is available (current: v{})",
+                                        "Update available: Beagle v{} (current: v{})",
                                         info.latest_version, info.current_version
                                     ))
                                     .strong()

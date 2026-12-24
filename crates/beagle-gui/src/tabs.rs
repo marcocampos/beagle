@@ -727,7 +727,7 @@ impl BeagleApp {
                     });
                     ui.checkbox(
                         &mut self.dl_auto_switch_flash,
-                        "Auto-load into Flash tab when finished (1-click Download → Flash)",
+                        "Auto-load into Flash tab when finished (1-click Download -> Flash)",
                     );
                 });
             });
@@ -751,7 +751,7 @@ impl BeagleApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(enabled, egui::Button::new("Use in Flash Tab →"))
+                                .add_enabled(enabled, egui::Button::new("Use in Flash Tab ->"))
                                 .clicked()
                             {
                                 self.set_image_path(downloaded.clone(), ctx);

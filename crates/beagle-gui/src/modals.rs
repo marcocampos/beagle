@@ -132,10 +132,10 @@ impl BeagleApp {
                                 ] {
                                     ui.label(RichText::new(lbl).strong());
                                     let mut shown = val.to_string();
-                                    ui.add(
+                                    ui.add_sized(
+                                        [320.0, 22.0],
                                         egui::TextEdit::singleline(&mut shown)
                                             .font(egui::TextStyle::Monospace)
-                                            .desired_width(310.0)
                                             .interactive(true),
                                     );
                                     if ui.small_button("Copy").clicked() {
@@ -197,13 +197,13 @@ impl BeagleApp {
                                 Some((algo, true)) => {
                                     ui.colored_label(
                                         Color32::from_rgb(72, 199, 142),
-                                        RichText::new(format!("✓ MATCH ({algo})")).strong(),
+                                        RichText::new(format!("MATCH ({algo})")).strong(),
                                     );
                                 }
                                 Some((algo, false)) => {
                                     ui.colored_label(
                                         Color32::from_rgb(241, 70, 104),
-                                        RichText::new(format!("✗ MISMATCH ({algo})")).strong(),
+                                        RichText::new(format!("MISMATCH ({algo})")).strong(),
                                     );
                                 }
                                 None => {

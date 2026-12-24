@@ -12,7 +12,7 @@
 ![Rust](https://img.shields.io/badge/written%20in-Rust-orange)
 ![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)
 
-[Features](#-features) • [Quick Start](#-quick-start) • [How It Works](#-how-it-works) • [CLI Guide](#-cli-guide) • [Architecture](#-architecture) • [Packaging](#-packaging--releases) • [Testing](#-testing--qemu-boot-suite)
+[Screenshots](#-screenshots) • [Features](#-features) • [Quick Start](#-quick-start) • [How It Works](#-how-it-works) • [CLI Guide](#-cli-guide) • [Architecture](#-architecture) • [Packaging](#-packaging--releases) • [Testing](#-testing--qemu-boot-suite)
 
 </div>
 
@@ -22,6 +22,33 @@ Beagle gives macOS and Linux users the power of **Rufus** and **Ventoy** in one 
 
 > [!TIP]
 > **Zero external dependencies:** Beagle implements GPT/MBR partitioning, FAT32/exFAT/ext4 formatting, ISO9660/UDF parsing, WIM splitting/decompression (XPRESS/LZX/LZMS/ESD), x86 BIOS bootloaders, and `x86_64`/`aarch64` UEFI drivers completely in-tree — no `wimlib`, `syslinux`, `grub-install`, or `mkfs` required.
+
+---
+
+## 📸 Screenshots
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/flash-dark.png" alt="Beagle Flash ISO — Dark Theme" width="380" /><br />
+      <sub><b>Flash ISO (Dark Theme)</b> — Windows 11 exFAT + UEFI ESP, edition picker & bypasses</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/multiboot-dark.png" alt="Beagle Multi-Boot UEFI USB" width="380" /><br />
+      <sub><b>Multi-Boot UEFI USB</b> — Ventoy-style multi-ISO drive with in-place append</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/download-dark.png" alt="Beagle Official ISO Downloader" width="380" /><br />
+      <sub><b>Official ISO Downloader</b> — Verified catalog &amp; one-click Download &amp; Flash</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/checksum-light.png" alt="Beagle Checksum Modal — Light Theme" width="380" /><br />
+      <sub><b><code>#</code> Checksum Modal (Light Theme)</b> — Single-pass MD5 / SHA-1 / SHA-256 / SHA-512</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
